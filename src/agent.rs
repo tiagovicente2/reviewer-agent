@@ -1,0 +1,1113 @@
+use std::env;
+use std::fs;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::model::{
+    AgentAvailability, AppSettings, CodeAgent, CustomInstruction, GeneratedReview,
+    GitHubPullRequestDetails, ModelListResult, ModelOption, ReviewFinding, ReviewInlineComment,
+    ReviewLanguage, ReviewSeverity, TranscriptEntry, TranscriptKind, VerdictRecommendation,
+};
+use crate::policy::{is_publishable_finding, reconcile_published_findings, sanitize_review_text};
+use crate::process::{command_exists, home_dir, run_command, run_command_streaming};
+use crate::storage::{now_iso_timestamp, ReviewStore};
+
+pub const MAX_PROMPT_DIFF_CHARS: usize = 160_000;
+
+pub fn list_agent_availability() -> Vec<AgentAvailability> {
+    CodeAgent::ALL.into_iter().map(check_agent).collect()
+}
+
+pub fn check_agent(agent: CodeAgent) -> AgentAvailability {
+    let installed = command_exists(agent.binary_name());
+    if !installed {
+        return AgentAvailability {
+            id: agent,
+            installed: false,
+            ready: false,
+            reason: Some(format!(
+                "`{}` was not found in PATH.",
+                agent.binary_name()
+            )),
+        };
+    }
+
+    let home = home_dir();
+    match agent {
+        CodeAgent::Pi => {
+            let auth_file = home.join(".pi/agent/auth.json");
+            let ready = fs::read_to_string(&auth_file)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.as_object().map(|o| !o.is_empty()))
+                .unwrap_or(false);
+            AgentAvailability {
+                id: agent,
+                installed: true,
+                ready,
+                reason: if ready {
+                    None
+                } else {
+                    Some("No credentials found in `~/.pi/agent/auth.json`.".to_string())
+                },
+            }
+        }
+        CodeAgent::Claude => {
+            let has_env = env::var("ANTHROPIC_API_KEY")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || env::var("ANTHROPIC_OAUTH_TOKEN")
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+            let creds = home.join(".claude/.credentials.json").is_file()
+                || home.join(".claude.json").is_file();
+            let ready = has_env || creds;
+            AgentAvailability {
+                id: agent,
+                installed: true,
+                ready,
+                reason: if ready {
+                    None
+                } else {
+                    Some("Run `claude login` or set `ANTHROPIC_API_KEY`.".to_string())
+                },
+            }
+        }
+        CodeAgent::Opencode => {
+            let has_env = env::var("OPENCODE_API_KEY")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || env::var("ANTHROPIC_API_KEY")
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+                || env::var("OPENAI_API_KEY")
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+            let cfg_dir = home.join(".config/opencode");
+            let auth_file = home.join(".local/share/opencode/auth.json");
+            let ready = has_env || cfg_dir.is_dir() || auth_file.is_file();
+            AgentAvailability {
+                id: agent,
+                installed: true,
+                ready,
+                reason: if ready {
+                    None
+                } else {
+                    Some("Configure OpenCode credentials (`opencode auth`).".to_string())
+                },
+            }
+        }
+        CodeAgent::Codex => {
+            let has_env = env::var("OPENAI_API_KEY")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let auth_file = home.join(".codex/auth.json").is_file();
+            let ready = has_env || auth_file;
+            AgentAvailability {
+                id: agent,
+                installed: true,
+                ready,
+                reason: if ready {
+                    None
+                } else {
+                    Some("Run `codex login` or set `OPENAI_API_KEY`.".to_string())
+                },
+            }
+        }
+    }
+}
+
+pub fn list_available_models(agent: CodeAgent) -> ModelListResult {
+    match agent {
+        CodeAgent::Claude => ModelListResult {
+            models: vec![
+                ModelOption {
+                    id: "sonnet".into(),
+                    label: "Claude Sonnet (sonnet)".into(),
+                    provider: Some("anthropic".into()),
+                },
+                ModelOption {
+                    id: "opus".into(),
+                    label: "Claude Opus (opus)".into(),
+                    provider: Some("anthropic".into()),
+                },
+                ModelOption {
+                    id: "haiku".into(),
+                    label: "Claude Haiku (haiku)".into(),
+                    provider: Some("anthropic".into()),
+                },
+                ModelOption {
+                    id: "fable".into(),
+                    label: "Claude Fable (fable)".into(),
+                    provider: Some("anthropic".into()),
+                },
+            ],
+            warning: None,
+        },
+        CodeAgent::Pi => {
+            let Ok(res) = run_command(
+                "pi",
+                &["--list-models"],
+                None,
+                &[("PI_SKIP_VERSION_CHECK", "1")],
+                Duration::from_secs(10),
+            ) else {
+                return ModelListResult {
+                    models: Vec::new(),
+                    warning: Some("Could not run `pi --list-models`.".into()),
+                };
+            };
+            if !res.is_success() {
+                return ModelListResult {
+                    models: Vec::new(),
+                    warning: Some("`pi --list-models` exited with an error.".into()),
+                };
+            }
+            let mut models = Vec::new();
+            for line in res.stdout.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with("provider")
+                    || trimmed.starts_with("---")
+                {
+                    continue;
+                }
+                let cols: Vec<&str> = trimmed.split_whitespace().collect();
+                if cols.len() >= 2 {
+                    let provider = cols[0];
+                    let model_id = cols[1];
+                    let full_id = if model_id.contains('/') {
+                        model_id.to_string()
+                    } else {
+                        format!("{provider}/{model_id}")
+                    };
+                    models.push(ModelOption {
+                        label: format!("{model_id} ({provider})"),
+                        id: full_id,
+                        provider: Some(provider.to_string()),
+                    });
+                }
+            }
+            ModelListResult {
+                models,
+                warning: None,
+            }
+        }
+        CodeAgent::Opencode => {
+            let Ok(res) = run_command("opencode", &["models"], None, &[], Duration::from_secs(10))
+            else {
+                return ModelListResult {
+                    models: Vec::new(),
+                    warning: Some("Could not run `opencode models`.".into()),
+                };
+            };
+            let mut models = Vec::new();
+            for line in res.stdout.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || !trimmed.contains('/') {
+                    continue;
+                }
+                let provider = trimmed.split('/').next().map(str::to_string);
+                models.push(ModelOption {
+                    id: trimmed.to_string(),
+                    label: trimmed.to_string(),
+                    provider,
+                });
+            }
+            ModelListResult {
+                models,
+                warning: None,
+            }
+        }
+        CodeAgent::Codex => {
+            let mut models = Vec::new();
+            let cache_path = home_dir().join(".codex/models_cache.json");
+            if let Ok(raw) = fs::read_to_string(cache_path) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if let Some(arr) = val.get("models").and_then(|m| m.as_array()) {
+                        for item in arr {
+                            if let Some(slug) = item.get("slug").and_then(|s| s.as_str()) {
+                                models.push(ModelOption {
+                                    id: slug.to_string(),
+                                    label: slug.to_string(),
+                                    provider: Some("openai".into()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            for fallback in [
+                "gpt-5.3-codex",
+                "gpt-5.2-codex",
+                "gpt-5-codex",
+                "o3",
+                "o4-mini",
+            ] {
+                if !models.iter().any(|m| m.id == fallback) {
+                    models.push(ModelOption {
+                        id: fallback.to_string(),
+                        label: fallback.to_string(),
+                        provider: Some("openai".into()),
+                    });
+                }
+            }
+            ModelListResult {
+                models,
+                warning: None,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prompts
+// ---------------------------------------------------------------------------
+
+pub fn build_system_prompt(
+    language: ReviewLanguage,
+    custom_instructions: &[CustomInstruction],
+) -> String {
+    let mut sections = vec![
+        "You are a staff-level software engineer performing a rigorous, high-signal pull request review.".to_string(),
+        format!("Write all human-readable review fields in {}.", language.prompt_name()),
+        "Focus on bugs, security vulnerabilities, race conditions, data loss risks, broken edge cases, and behavioral regressions.".to_string(),
+        "Avoid nitpicking formatting or style unless it causes a defect.".to_string(),
+        r#"Output your review as newline-delimited JSON (NDJSON) events, one JSON object per line, with no surrounding markdown code fences:
+{"type":"thinking","content":"Brief note on what you are analyzing"}
+{"type":"check","target":"path/to/file.rs","content":"What you verified in this file"}
+{"type":"finding","id":"f-1","severity":"critical|high|medium|low|info","title":"Short title","filePath":"path/to/file.rs","lineStart":42,"lineEnd":45,"codeSnippet":"optional code","body":"Detailed explanation of the issue and impact","suggestedCommentBody":"Concise GitHub inline comment","fixSuggestion":"replacement code for the target line range (or null)","confidence":0.92}
+{"type":"summary","summary":"Overall assessment of the PR","publishableBody":"Concise top-level GitHub review comment","verdictRecommendation":"approve|comment|request_changes","severity":"critical|high|medium|low|info"}"#.to_string(),
+    ];
+
+    let active_instructions: Vec<String> = custom_instructions
+        .iter()
+        .filter(|i| !i.content.trim().is_empty())
+        .map(|i| format!("### {}\n{}", i.name.trim(), i.content.trim()))
+        .collect();
+
+    if !active_instructions.is_empty() {
+        sections.push(format!(
+            "## Custom Reviewer Instructions\n\n{}",
+            active_instructions.join("\n\n")
+        ));
+    }
+
+    sections.join("\n\n")
+}
+
+pub fn build_user_prompt(details: &GitHubPullRequestDetails) -> (String, bool) {
+    let mut diff_text = details.diff.clone();
+    let mut truncated = false;
+    if diff_text.len() > MAX_PROMPT_DIFF_CHARS {
+        let mut cut = MAX_PROMPT_DIFF_CHARS;
+        while !diff_text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        diff_text.truncate(cut);
+        diff_text.push_str("\n\n... [Diff truncated due to size limit] ...");
+        truncated = true;
+    }
+
+    let file_list = if details.files.is_empty() {
+        "None listed".to_string()
+    } else {
+        details
+            .files
+            .iter()
+            .map(|f| format!("- `{}` (+{} / -{})", f.path, f.additions, f.deletions))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let mut thread_lines = Vec::new();
+    for thread in &details.review_threads {
+        if let Some(first) = thread.comments.first() {
+            let loc = match (&thread.path, thread.line) {
+                (Some(p), Some(l)) => format!("{p}:{l}"),
+                (Some(p), None) => p.clone(),
+                _ => "general".to_string(),
+            };
+            let status = if thread.is_resolved {
+                "resolved"
+            } else {
+                "active"
+            };
+            thread_lines.push(format!(
+                "- [{status}] `{loc}` (@{}): {}",
+                first.author,
+                first.body.lines().next().unwrap_or("")
+            ));
+        }
+    }
+
+    let threads_section = if thread_lines.is_empty() {
+        "No existing inline review threads.".to_string()
+    } else {
+        thread_lines.join("\n")
+    };
+
+    let body_section = if details.body.trim().is_empty() {
+        "_No description provided._".to_string()
+    } else {
+        details.body.trim().to_string()
+    };
+
+    let prompt = format!(
+        r#"# Pull Request Metadata
+- **Repository:** `{repo}`
+- **PR Number:** #{num}
+- **Title:** {title}
+- **Author:** @{author}
+- **Branches:** `{head_ref}` -> `{base_ref}` (HEAD `{head_sha}`)
+- **Changes:** {files_count} files (+{add} / -{del})
+
+## Description
+{body_section}
+
+## Changed Files
+{file_list}
+
+## Existing Review Threads (Avoid Duplicating These)
+{threads_section}
+
+## Unified Diff
+```diff
+{diff_text}
+```
+"#,
+        repo = details.repo,
+        num = details.pull_request_number,
+        title = details.title,
+        author = details.author,
+        head_ref = details.head_ref_name,
+        base_ref = details.base_ref_name,
+        head_sha = details.head_sha,
+        files_count = details.changed_files_count,
+        add = details.additions,
+        del = details.deletions,
+    );
+
+    (prompt, truncated)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Execution & Output Parsing
+// ---------------------------------------------------------------------------
+
+pub fn generate_review_streaming<F>(
+    details: &GitHubPullRequestDetails,
+    settings: &AppSettings,
+    mut on_progress: F,
+) -> Result<GeneratedReview, String>
+where
+    F: FnMut(TranscriptEntry, &str),
+{
+    let agent = settings.code_agent;
+    let model = settings
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let system_prompt = build_system_prompt(settings.review_language, &settings.custom_instructions);
+    let (user_prompt, diff_was_truncated) = build_user_prompt(details);
+
+    on_progress(
+        TranscriptEntry {
+            kind: TranscriptKind::Prompt,
+            text: format!(
+                "Prepared review prompt for {}#{} ({} files, +{} / -{}) using {}.",
+                details.repo,
+                details.pull_request_number,
+                details.changed_files_count,
+                details.additions,
+                details.deletions,
+                agent.label()
+            ),
+        },
+        "",
+    );
+
+    let mut accumulated_text = String::new();
+    let mut emitted_line_buffer = String::new();
+
+    let (program, args, stdin_payload, extra_env) =
+        build_agent_invocation(agent, model, &system_prompt, &user_prompt);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let res = run_command_streaming(
+        program,
+        &arg_refs,
+        Some(&stdin_payload),
+        &extra_env,
+        Duration::from_secs(300),
+        |raw_line| {
+            if let Some(delta) = extract_agent_stream_delta(agent, raw_line) {
+                accumulated_text.push_str(&delta);
+                emitted_line_buffer.push_str(&delta);
+
+                while let Some(nl_pos) = emitted_line_buffer.find('\n') {
+                    let complete_line = emitted_line_buffer[..nl_pos].trim().to_string();
+                    emitted_line_buffer.drain(..=nl_pos);
+                    if let Some(entry) = parse_ndjson_transcript_line(&complete_line) {
+                        on_progress(entry, &accumulated_text);
+                    }
+                }
+            }
+        },
+    )?;
+
+    if !res.is_success() && accumulated_text.trim().is_empty() {
+        let err = if !res.stderr.trim().is_empty() {
+            res.stderr.trim().to_string()
+        } else {
+            format!("`{program}` exited with code {}.", res.exit_code)
+        };
+        return Err(err);
+    }
+
+    let final_raw = if accumulated_text.trim().is_empty() {
+        res.stdout.clone()
+    } else {
+        accumulated_text
+    };
+
+    let model_label = match model {
+        Some(m) => format!("{} ({m})", agent.label()),
+        None => agent.label().to_string(),
+    };
+
+    let mut review = parse_generated_review(
+        &final_raw,
+        &model_label,
+        &details.head_sha,
+        diff_was_truncated,
+    );
+
+    review.findings = reconcile_published_findings(&review.findings, &details.review_threads);
+
+    if !details.head_sha.is_empty() {
+        let store = ReviewStore::default();
+        let _ = store.save_generated_review(
+            &details.repo,
+            details.pull_request_number,
+            &details.head_sha,
+            &review,
+        );
+    }
+
+    Ok(review)
+}
+
+fn build_agent_invocation(
+    agent: CodeAgent,
+    model: Option<&str>,
+    system_prompt: &str,
+    user_prompt: &str,
+) -> (
+    &'static str,
+    Vec<String>,
+    String,
+    Vec<(&'static str, &'static str)>,
+) {
+    match agent {
+        CodeAgent::Pi => {
+            let mut args = vec!["-p".to_string()];
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.extend([
+                "--mode".to_string(),
+                "json".to_string(),
+                "--no-tools".to_string(),
+                "--no-context-files".to_string(),
+                "--no-session".to_string(),
+                "--thinking".to_string(),
+                "medium".to_string(),
+                "--system-prompt".to_string(),
+                system_prompt.to_string(),
+            ]);
+            (
+                "pi",
+                args,
+                user_prompt.to_string(),
+                vec![("PI_SKIP_VERSION_CHECK", "1")],
+            )
+        }
+        CodeAgent::Claude => {
+            let mut args = vec!["-p".to_string()];
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.extend([
+                "--allowedTools".to_string(),
+                "Bash(pxdocs:*)".to_string(),
+                "--system-prompt".to_string(),
+                system_prompt.to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--include-partial-messages".to_string(),
+            ]);
+            ("claude", args, user_prompt.to_string(), Vec::new())
+        }
+        CodeAgent::Opencode => {
+            let mut args = vec!["run".to_string(), "--pure".to_string()];
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.extend([
+                "--title".to_string(),
+                "Reviewer Agent".to_string(),
+                "--format".to_string(),
+                "json".to_string(),
+            ]);
+            let combined = format!("{system_prompt}\n\n{user_prompt}");
+            ("opencode", args, combined, Vec::new())
+        }
+        CodeAgent::Codex => {
+            let mut args = vec![
+                "exec".to_string(),
+                "--sandbox".to_string(),
+                "read-only".to_string(),
+                "--ignore-rules".to_string(),
+                "--json".to_string(),
+            ];
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push("-".to_string());
+            let combined = format!("{system_prompt}\n\n{user_prompt}");
+            ("codex", args, combined, Vec::new())
+        }
+    }
+}
+
+pub fn extract_agent_stream_delta(agent: CodeAgent, raw_line: &str) -> Option<String> {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Some(raw_line.to_string());
+    };
+
+    // If the line itself is already a review event (`{"type":"thinking"|"check"|"finding"|"summary"}`), return it as a line.
+    if let Some(ev_type) = val.get("type").and_then(|t| t.as_str()) {
+        if matches!(ev_type, "thinking" | "check" | "finding" | "summary") {
+            return Some(format!("{trimmed}\n"));
+        }
+    }
+
+    match agent {
+        CodeAgent::Pi => {
+            if val.get("type").and_then(|t| t.as_str()) == Some("message_update") {
+                if let Some(ame) = val.get("assistantMessageEvent") {
+                    if ame.get("type").and_then(|t| t.as_str()) == Some("text_delta") {
+                        if let Some(delta) = ame.get("delta").and_then(|d| d.as_str()) {
+                            return Some(delta.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        }
+        CodeAgent::Claude => {
+            let ev_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if ev_type == "stream_event" {
+                if let Some(delta) = val
+                    .get("event")
+                    .and_then(|e| e.get("delta"))
+                    .and_then(|d| d.get("text"))
+                    .and_then(|t| t.as_str())
+                {
+                    return Some(delta.to_string());
+                }
+            } else if ev_type == "result" {
+                if let Some(res) = val.get("result").and_then(|r| r.as_str()) {
+                    return Some(format!("{res}\n"));
+                }
+            }
+            None
+        }
+        CodeAgent::Opencode => {
+            if val.get("type").and_then(|t| t.as_str()) == Some("text") {
+                if let Some(text) = val
+                    .get("part")
+                    .and_then(|p| p.get("text"))
+                    .and_then(|t| t.as_str())
+                {
+                    return Some(text.to_string());
+                }
+            }
+            None
+        }
+        CodeAgent::Codex => {
+            let ev_type = val.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if ev_type == "item.completed" || ev_type == "message" {
+                if let Some(text) = val
+                    .get("item")
+                    .and_then(|i| i.get("text"))
+                    .or_else(|| val.get("content"))
+                    .and_then(|t| t.as_str())
+                {
+                    return Some(format!("{text}\n"));
+                }
+            }
+            None
+        }
+    }
+}
+
+pub fn parse_ndjson_transcript_line(line: &str) -> Option<TranscriptEntry> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let ev_type = val.get("type").and_then(|t| t.as_str())?;
+    match ev_type {
+        "thinking" => {
+            let content = val.get("content").and_then(|c| c.as_str())?.trim();
+            if content.is_empty() {
+                return None;
+            }
+            Some(TranscriptEntry {
+                kind: TranscriptKind::Thought,
+                text: content.to_string(),
+            })
+        }
+        "check" => {
+            let content = val.get("content").and_then(|c| c.as_str())?.trim();
+            let target = val
+                .get("target")
+                .and_then(|t| t.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Some(TranscriptEntry {
+                kind: TranscriptKind::Check { target },
+                text: content.to_string(),
+            })
+        }
+        "finding" => {
+            let title = val
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or("Finding");
+            let file_path = val.get("filePath").and_then(|f| f.as_str()).unwrap_or("");
+            let severity = val
+                .get("severity")
+                .and_then(|s| s.as_str())
+                .and_then(ReviewSeverity::parse);
+            let text = if file_path.is_empty() {
+                title.to_string()
+            } else {
+                format!("{title} ({file_path})")
+            };
+            Some(TranscriptEntry {
+                kind: TranscriptKind::Finding { severity },
+                text,
+            })
+        }
+        "summary" => {
+            let summary = val.get("summary").and_then(|s| s.as_str())?.trim();
+            Some(TranscriptEntry {
+                kind: TranscriptKind::Summary,
+                text: summary.to_string(),
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn parse_generated_review(
+    raw_output: &str,
+    model_label: &str,
+    head_sha: &str,
+    diff_was_truncated: bool,
+) -> GeneratedReview {
+    let generated_at = now_iso_timestamp();
+
+    // 1. Try NDJSON event assembly
+    if let Some(assembled) = assemble_from_ndjson_events(
+        raw_output,
+        model_label,
+        &generated_at,
+        head_sha,
+        diff_was_truncated,
+    ) {
+        return assembled;
+    }
+
+    // 2. Try single JSON object extraction
+    if let Some(parsed_obj) = extract_json_review_object(
+        raw_output,
+        model_label,
+        &generated_at,
+        head_sha,
+        diff_was_truncated,
+    ) {
+        return parsed_obj;
+    }
+
+    // 3. Fallback to plain markdown summary
+    let clean = sanitize_review_text(raw_output);
+    let summary = if clean.is_empty() {
+        "Review completed without structured output.".to_string()
+    } else {
+        clean.clone()
+    };
+
+    GeneratedReview {
+        summary: summary.clone(),
+        publishable_body: summary,
+        verdict_recommendation: VerdictRecommendation::Comment,
+        severity: ReviewSeverity::Info,
+        findings: Vec::new(),
+        inline_comments: Vec::new(),
+        raw_output: raw_output.to_string(),
+        model_label: model_label.to_string(),
+        generated_at,
+        reviewed_head_sha: head_sha.to_string(),
+        diff_was_truncated,
+    }
+}
+
+fn assemble_from_ndjson_events(
+    raw_output: &str,
+    model_label: &str,
+    generated_at: &str,
+    head_sha: &str,
+    diff_was_truncated: bool,
+) -> Option<GeneratedReview> {
+    let mut findings = Vec::new();
+    let mut summary_val: Option<Value> = None;
+    let mut event_count = 0usize;
+
+    for line in raw_output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(ev_type) = val.get("type").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        match ev_type {
+            "thinking" | "check" => {
+                event_count += 1;
+            }
+            "finding" => {
+                event_count += 1;
+                if let Some(f) = parse_finding_value(&val, findings.len() + 1) {
+                    findings.push(f);
+                }
+            }
+            "summary" => {
+                event_count += 1;
+                summary_val = Some(val);
+            }
+            _ => {}
+        }
+    }
+
+    if event_count == 0 {
+        return None;
+    }
+
+    let highest_finding_severity = findings
+        .iter()
+        .map(|f| f.severity)
+        .min()
+        .unwrap_or(ReviewSeverity::Info);
+
+    let (summary, publishable_body, verdict_recommendation, severity) =
+        if let Some(s_val) = summary_val {
+            let s_text = s_val
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(sanitize_review_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Review completed.".to_string());
+            let pub_body = s_val
+                .get("publishableBody")
+                .and_then(|v| v.as_str())
+                .map(sanitize_review_text)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| s_text.clone());
+            let verdict = s_val
+                .get("verdictRecommendation")
+                .and_then(|v| v.as_str())
+                .and_then(VerdictRecommendation::parse)
+                .unwrap_or_else(|| infer_verdict(&findings));
+            let sev = s_val
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .and_then(ReviewSeverity::parse)
+                .unwrap_or(highest_finding_severity);
+            (s_text, pub_body, verdict, sev)
+        } else {
+            let s_text = if findings.is_empty() {
+                "No issues identified in this pull request.".to_string()
+            } else {
+                format!("Identified {} finding(s) during review.", findings.len())
+            };
+            (
+                s_text.clone(),
+                s_text,
+                infer_verdict(&findings),
+                highest_finding_severity,
+            )
+        };
+
+    let inline_comments = build_inline_comments_from_findings(&findings);
+
+    Some(GeneratedReview {
+        summary,
+        publishable_body,
+        verdict_recommendation,
+        severity,
+        findings,
+        inline_comments,
+        raw_output: raw_output.to_string(),
+        model_label: model_label.to_string(),
+        generated_at: generated_at.to_string(),
+        reviewed_head_sha: head_sha.to_string(),
+        diff_was_truncated,
+    })
+}
+
+fn extract_json_review_object(
+    raw_output: &str,
+    model_label: &str,
+    generated_at: &str,
+    head_sha: &str,
+    diff_was_truncated: bool,
+) -> Option<GeneratedReview> {
+    let start = raw_output.find('{')?;
+    let end = raw_output.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    let candidate = &raw_output[start..=end];
+    let val: Value = serde_json::from_str(candidate).ok()?;
+    let obj = val.as_object()?;
+    if !obj.contains_key("summary") && !obj.contains_key("findings") {
+        return None;
+    }
+
+    let mut findings = Vec::new();
+    if let Some(arr) = val.get("findings").and_then(|f| f.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            if let Some(f) = parse_finding_value(item, idx + 1) {
+                findings.push(f);
+            }
+        }
+    }
+
+    let highest_finding_severity = findings
+        .iter()
+        .map(|f| f.severity)
+        .min()
+        .unwrap_or(ReviewSeverity::Info);
+
+    let summary = val
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(sanitize_review_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Review completed.".to_string());
+    let publishable_body = val
+        .get("publishableBody")
+        .and_then(|v| v.as_str())
+        .map(sanitize_review_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| summary.clone());
+    let verdict_recommendation = val
+        .get("verdictRecommendation")
+        .and_then(|v| v.as_str())
+        .and_then(VerdictRecommendation::parse)
+        .unwrap_or_else(|| infer_verdict(&findings));
+    let severity = val
+        .get("severity")
+        .and_then(|v| v.as_str())
+        .and_then(ReviewSeverity::parse)
+        .unwrap_or(highest_finding_severity);
+
+    let inline_comments = build_inline_comments_from_findings(&findings);
+
+    Some(GeneratedReview {
+        summary,
+        publishable_body,
+        verdict_recommendation,
+        severity,
+        findings,
+        inline_comments,
+        raw_output: raw_output.to_string(),
+        model_label: model_label.to_string(),
+        generated_at: generated_at.to_string(),
+        reviewed_head_sha: head_sha.to_string(),
+        diff_was_truncated,
+    })
+}
+
+fn parse_finding_value(val: &Value, index: usize) -> Option<ReviewFinding> {
+    let title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(sanitize_review_text)
+        .filter(|s| !s.is_empty())?;
+    let body = val
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(sanitize_review_text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| title.clone());
+    let file_path = val
+        .get("filePath")
+        .or_else(|| val.get("path"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let severity = val
+        .get("severity")
+        .and_then(|v| v.as_str())
+        .and_then(ReviewSeverity::parse)
+        .unwrap_or(ReviewSeverity::Info);
+    let id = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("finding-{index}"));
+    let line_start = val
+        .get("lineStart")
+        .or_else(|| val.get("line"))
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .map(|n| n as u32);
+    let line_end = val
+        .get("lineEnd")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0)
+        .map(|n| n as u32)
+        .or(line_start);
+    let code_snippet = val
+        .get("codeSnippet")
+        .and_then(|v| v.as_str())
+        .map(sanitize_review_text)
+        .filter(|s| !s.is_empty());
+    let suggested_comment_body = val
+        .get("suggestedCommentBody")
+        .and_then(|v| v.as_str())
+        .map(sanitize_review_text)
+        .filter(|s| !s.is_empty());
+    let fix_suggestion = val
+        .get("fixSuggestion")
+        .and_then(|v| v.as_str())
+        .map(sanitize_review_text)
+        .filter(|s| !s.is_empty());
+    let confidence = val
+        .get("confidence")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.85)
+        .clamp(0.0, 1.0);
+
+    Some(ReviewFinding {
+        id,
+        severity,
+        title,
+        file_path,
+        line_start,
+        line_end,
+        code_snippet,
+        body,
+        suggested_comment_body,
+        fix_suggestion,
+        confidence,
+        publication: None,
+    })
+}
+
+fn infer_verdict(findings: &[ReviewFinding]) -> VerdictRecommendation {
+    if findings
+        .iter()
+        .any(|f| matches!(f.severity, ReviewSeverity::Critical | ReviewSeverity::High))
+    {
+        VerdictRecommendation::RequestChanges
+    } else if findings.is_empty() {
+        VerdictRecommendation::Approve
+    } else {
+        VerdictRecommendation::Comment
+    }
+}
+
+fn build_inline_comments_from_findings(findings: &[ReviewFinding]) -> Vec<ReviewInlineComment> {
+    findings
+        .iter()
+        .filter(|f| is_publishable_finding(f))
+        .filter_map(|f| {
+            let line = f.target_line()?;
+            Some(ReviewInlineComment {
+                path: f.file_path.clone(),
+                line,
+                side: "RIGHT".to_string(),
+                body: f.comment_body().to_string(),
+                author: None,
+                created_at: None,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembles_ndjson_review_events() {
+        let stream = r#"
+{"type":"thinking","content":"Checking diff for memory safety and bounds."}
+{"type":"check","target":"src/diff.rs","content":"Verified hunk line ranges."}
+{"type":"finding","id":"f-1","severity":"high","title":"Unchecked index","filePath":"src/diff.rs","lineStart":42,"lineEnd":44,"body":"Index can exceed slice length on empty hunk.","fixSuggestion":"if idx < slice.len() {","confidence":0.94}
+{"type":"summary","summary":"Found one high-severity bounds issue.","publishableBody":"Please guard the slice index in `src/diff.rs`.","verdictRecommendation":"request_changes","severity":"high"}
+"#;
+
+        let review = parse_generated_review(stream, "claude (sonnet)", "deadbeef", false);
+        assert_eq!(
+            review.verdict_recommendation,
+            VerdictRecommendation::RequestChanges
+        );
+        assert_eq!(review.severity, ReviewSeverity::High);
+        assert_eq!(review.findings.len(), 1);
+        assert_eq!(review.findings[0].file_path, "src/diff.rs");
+        assert_eq!(review.findings[0].line_start, Some(42));
+        assert_eq!(review.inline_comments.len(), 1);
+    }
+
+    #[test]
+    fn parses_transcript_lines() {
+        let entry = parse_ndjson_transcript_line(
+            r#"{"type":"check","target":"src/main.rs","content":"Checked init flow"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            entry.kind,
+            TranscriptKind::Check {
+                target: Some("src/main.rs".into())
+            }
+        );
+        assert_eq!(entry.text, "Checked init flow");
+    }
+}

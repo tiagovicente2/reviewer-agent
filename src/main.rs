@@ -1,0 +1,157 @@
+pub mod agent;
+pub mod github;
+pub mod model;
+pub mod policy;
+pub mod process;
+pub mod state;
+pub mod storage;
+pub mod view;
+
+use rune::{App, AppSpec, Chrome, Key, KeyEvent, Tx, Waker};
+use rune_kit::shell;
+
+use crate::state::{ActiveModal, AppState, Screen, WorkspaceTab};
+
+const SCENES: &[(&str, fn(&mut AppState))] = &[
+    ("default", |s| s.load_demo_scene("changes")),
+    ("overview", |s| s.load_demo_scene("overview")),
+    ("changes", |s| s.load_demo_scene("changes")),
+    ("changes-split", |s| s.load_demo_scene("changes-split")),
+    ("composer", |s| s.load_demo_scene("composer")),
+    ("review", |s| s.load_demo_scene("review")),
+    ("generating", |s| s.load_demo_scene("generating")),
+    ("settings", |s| s.load_demo_scene("settings")),
+    ("onboarding", |s| s.load_demo_scene("onboarding")),
+];
+
+fn init() -> AppState {
+    AppState::default()
+}
+
+fn setup(s: &mut AppState, waker: Waker) {
+    s.waker = Some(waker);
+    let args = std::env::args().collect::<Vec<_>>();
+    let has_scene_arg = args.iter().any(|a| a == "--scene" || a == "--snap" || a == "--tree");
+    if !has_scene_arg {
+        s.is_headless_scene = false;
+        s.start_bootstrap();
+    }
+}
+
+fn poll(s: &mut AppState, _elapsed: f64, tx: &mut Tx) -> bool {
+    s.drain_background(tx);
+    false
+}
+
+fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        if s.modal != ActiveModal::None {
+            s.modal = ActiveModal::None;
+            return true;
+        }
+        if s.inline_composer.is_some() {
+            s.inline_composer = None;
+            s.diff.set_selection(None);
+            s.rebuild_diff_annotations();
+            return true;
+        }
+        if s.screen == Screen::Settings {
+            s.screen = Screen::Workspace;
+            return true;
+        }
+    }
+
+    if shell::is_sidebar_toggle(ev) {
+        s.sidebar.toggle();
+        return true;
+    }
+
+    if ev.is_command('i') && ev.mods.alt {
+        s.inspector.toggle();
+        return true;
+    }
+
+    if ev.is_command(',') {
+        s.screen = if s.screen == Screen::Settings {
+            Screen::Workspace
+        } else {
+            Screen::Settings
+        };
+        return true;
+    }
+
+    if ev.is_command('r') && s.screen == Screen::Workspace {
+        s.refresh_inbox();
+        return true;
+    }
+
+    if ev.is_command('1') && s.screen == Screen::Workspace {
+        s.active_tab = WorkspaceTab::Overview;
+        return true;
+    }
+    if ev.is_command('2') && s.screen == Screen::Workspace {
+        s.active_tab = WorkspaceTab::Changes;
+        return true;
+    }
+    if ev.is_command('3') && s.screen == Screen::Workspace {
+        s.active_tab = WorkspaceTab::Review;
+        return true;
+    }
+
+    if s.screen == Screen::Workspace && s.active_tab == WorkspaceTab::Changes && tx.focused().is_none() {
+        if s.diff.key(ev, tx) {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub fn app_spec() -> AppSpec<AppState> {
+    AppSpec {
+        min_size: Some((960.0, 620.0)),
+        scenes: SCENES,
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        setup: Some(setup),
+        poll: Some(poll),
+        on_key: Some(on_key),
+        ..AppSpec::new("Reviewer Agent", (1340.0, 840.0), init, view::view)
+    }
+}
+
+fn main() {
+    rune::set_app_id("dev.local.reviewer-agent");
+    let chrome = Chrome {
+        full_size_content: true,
+        traffic_lights: Some((16.0, 25.0)),
+        drag_regions: true,
+    };
+    App::new(app_spec()).chrome(chrome).modifier_keys().run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn renders_all_workspace_scenes_headlessly() {
+        for &(scene_name, apply_scene) in SCENES {
+            let mut state = AppState::default();
+            apply_scene(&mut state);
+            let mut rt = Runtime::new(state, view::view, (1340.0, 840.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.frame(1.0 / 60.0);
+            let probe = match scene_name {
+                "settings" => "settings-save-btn",
+                "onboarding" => "onboarding-card",
+                _ => "pr-subheader",
+            };
+            assert!(
+                rt.find(probe).is_some(),
+                "scene `{scene_name}` did not render `{probe}`"
+            );
+        }
+    }
+}

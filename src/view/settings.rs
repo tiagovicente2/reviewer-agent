@@ -1,0 +1,618 @@
+use rune::{col, icon, row, text, El, TextEdit, Tx};
+use rune_kit::shell::Page;
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
+    SegmentedControl, TextInput,
+};
+use rune_theme_opencode::icons;
+
+use crate::agent::{list_agent_availability, list_available_models};
+use crate::github::check_auth_status;
+use crate::model::{CodeAgent, ColorMode, ReviewLanguage};
+use crate::state::{ActiveModal, AppState, BackgroundMsg, Screen};
+use crate::storage::save_app_settings;
+use crate::view::{mono_small, scroll_y};
+
+pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+
+    let back = Button::new("Back to Workspace")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Regular)
+        .icon(&icons::ARROW_LEFT)
+        .on_press(|s: &mut AppState| s.screen = Screen::Workspace)
+        .build(k)
+        .key("settings-back-btn");
+
+    let save_btn = Button::new("Save Changes")
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Regular)
+        .icon(&icons::CHECK)
+        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+            s.persist_settings(tx);
+        })
+        .build(k)
+        .key("settings-save-btn");
+
+    // 1. Appearance Section
+    let color_idx = match s.settings.color_mode {
+        ColorMode::System => Some(0),
+        ColorMode::Light => Some(1),
+        ColorMode::Dark => Some(2),
+    };
+    let color_seg = SegmentedControl::new(&["System", "Light", "Dark"], color_idx)
+        .label("Theme color mode")
+        .width(Some(240.0))
+        .on_pick(|s: &mut AppState, idx, _| {
+            s.settings.color_mode = match idx {
+                1 => ColorMode::Light,
+                2 => ColorMode::Dark,
+                _ => ColorMode::System,
+            };
+            let _ = save_app_settings(&s.settings);
+        })
+        .build(k)
+        .key("settings-color-mode");
+
+    let appearance_card = section_card(
+        k,
+        "appearance-card",
+        "Appearance",
+        "Choose how Reviewer Agent adapts to your desktop color theme.",
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .child(
+                text("Theme Mode")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base),
+            )
+            .child(color_seg),
+    );
+
+    // 2. Coding Agent & Model Section
+    let mut agent_grid = col().w_full().gap(8.0);
+    for agent in CodeAgent::ALL {
+        let selected = s.settings.code_agent == agent;
+        let avail = s.agents.iter().find(|a| a.id == agent);
+        let ready = avail.is_some_and(|a| a.ready);
+        let installed = avail.is_some_and(|a| a.installed);
+
+        let status_badge = if ready {
+            Badge::new("Ready").variant(BadgeVariant::Accent).build(k)
+        } else if installed {
+            Badge::new("Needs Auth")
+                .variant(BadgeVariant::Neutral)
+                .build(k)
+        } else {
+            Badge::new("Not Installed")
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+        };
+
+        let reason_line = avail
+            .and_then(|a| a.reason.as_deref())
+            .unwrap_or(agent.description());
+
+        let agent_row = row()
+            .key(format!("agent-card-{}", agent.as_str()))
+            .role("button")
+            .label(agent.label())
+            .w_full()
+            .padding(12.0)
+            .radius(k.radius.sm)
+            .fill(if selected { c.layer_02 } else { c.bg_base })
+            .border(
+                1.0,
+                if selected {
+                    c.border_focus
+                } else {
+                    c.border_weak
+                },
+            )
+            .hover(c.hover)
+            .center_y()
+            .justify_between()
+            .on_press(move |s: &mut AppState| {
+                s.select_code_agent(agent);
+            })
+            .child(
+                col()
+                    .gap(2.0)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(agent.label())
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_base),
+                            )
+                            .child(
+                                text(format!("`{}`", agent.binary_name()))
+                                    .font(mono_small(k))
+                                    .color(c.text_faint),
+                            ),
+                    )
+                    .child(
+                        text(reason_line.to_string())
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .truncate(),
+                    ),
+            )
+            .child(status_badge);
+
+        agent_grid = agent_grid.child(agent_row);
+    }
+
+    let model_input = TextInput::new(&s.settings_model_edit)
+        .label("Model override")
+        .placeholder("Default agent model (or type provider/model)...")
+        .clear_button()
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.settings_model_edit)
+        .on_action(|s: &mut AppState, _| {
+            s.settings_model_edit = TextEdit::new("");
+            s.settings.model = None;
+            let _ = save_app_settings(&s.settings);
+        })
+        .build(k)
+        .key("settings-model-input");
+
+    let mut model_chips = row().w_full().gap(6.0).flex_wrap().center_y();
+    for m in s.models.iter().take(8) {
+        let model_id = m.id.clone();
+        let active = s.settings_model_edit.text.trim() == model_id;
+        model_chips = model_chips.child(
+            row()
+                .key(format!("model-chip-{model_id}"))
+                .role("button")
+                .label(m.label.clone())
+                .h(22.0)
+                .px(8.0)
+                .radius(4.0)
+                .center()
+                .fill(if active { c.layer_03 } else { c.layer_02 })
+                .border(
+                    0.5,
+                    if active {
+                        c.border_focus
+                    } else {
+                        c.border_weak
+                    },
+                )
+                .hover(c.hover)
+                .on_press(move |s: &mut AppState| {
+                    s.settings_model_edit = TextEdit::new(model_id.clone());
+                    s.settings.model = Some(model_id.clone());
+                    let _ = save_app_settings(&s.settings);
+                })
+                .child(
+                    text(m.id.clone())
+                        .font(mono_small(k))
+                        .color(c.text_base),
+                ),
+        );
+    }
+
+    let agent_card = section_card(
+        k,
+        "agent-settings-card",
+        "Coding Agent & Model",
+        "Select the local CLI agent used to analyze pull requests and stream structured NDJSON findings.",
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(agent_grid)
+            .child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .child(
+                                text("Model")
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_base),
+                            )
+                            .child(
+                                Button::new("Refresh Agent Status")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .icon(&icons::REFRESH)
+                                    .on_press(|s: &mut AppState| {
+                                        let active = s.settings.code_agent;
+                                        s.spawn_bg(move |tx, waker| {
+                                            let agents = list_agent_availability();
+                                            let models = list_available_models(active);
+                                            let _ = tx.send(BackgroundMsg::AgentStatusRefreshed {
+                                                agents,
+                                                models,
+                                            });
+                                            if let Some(w) = waker {
+                                                w();
+                                            }
+                                        });
+                                    })
+                                    .build(k)
+                                    .key("refresh-agent-status-btn"),
+                            ),
+                    )
+                    .child(model_input)
+                    .children(if !s.models.is_empty() {
+                        Some(model_chips)
+                    } else {
+                        None
+                    }),
+            ),
+    );
+
+    // 3. Review Language & Export Directory
+    let mut lang_row = row().w_full().gap(6.0).flex_wrap().center_y();
+    for lang in ReviewLanguage::ALL {
+        let active = s.settings.review_language == lang;
+        lang_row = lang_row.child(
+            row()
+                .key(format!("lang-pill-{}", lang.as_str()))
+                .role("button")
+                .label(lang.label())
+                .h(28.0)
+                .px(10.0)
+                .radius(k.radius.sm)
+                .center()
+                .fill(if active { c.layer_03 } else { c.bg_base })
+                .border(
+                    1.0,
+                    if active {
+                        c.border_focus
+                    } else {
+                        c.border_weak
+                    },
+                )
+                .hover(c.hover)
+                .on_press(move |s: &mut AppState| {
+                    s.settings.review_language = lang;
+                    let _ = save_app_settings(&s.settings);
+                })
+                .child(
+                    text(format!("{} ({})", lang.label(), lang.as_str()))
+                        .font(k.ty.ui)
+                        .color(if active { c.text_base } else { c.text_muted }),
+                ),
+        );
+    }
+
+    let export_dir_input = TextInput::new(&s.settings_export_dir_edit)
+        .label("Markdown Export Directory")
+        .placeholder("~/Downloads (default when empty)")
+        .leading_icon(&icons::FOLDER)
+        .clear_button()
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.settings_export_dir_edit)
+        .on_action(|s: &mut AppState, _| {
+            s.settings_export_dir_edit = TextEdit::new("");
+        })
+        .build(k)
+        .key("settings-export-dir-input");
+
+    let preferences_card = section_card(
+        k,
+        "preferences-card",
+        "Review Language & Export",
+        "Configure the human-readable output language and default folder for exported `.md` reviews.",
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text("Review Output Language")
+                            .font(k.ty.ui_medium)
+                            .color(c.text_base),
+                    )
+                    .child(lang_row),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        text("Markdown Export Folder")
+                            .font(k.ty.ui_medium)
+                            .color(c.text_base),
+                    )
+                    .child(export_dir_input),
+            ),
+    );
+
+    // 4. Custom Reviewer Instructions
+    let mut inst_list = col().w_full().gap(8.0);
+    for (idx, inst) in s.settings.custom_instructions.iter().enumerate() {
+        let preview = inst
+            .content
+            .lines()
+            .find(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+            .unwrap_or("Custom reviewer rule")
+            .to_string();
+
+        let row_el = row()
+            .key(format!("inst-row-{idx}"))
+            .w_full()
+            .padding(10.0)
+            .radius(k.radius.sm)
+            .fill(c.bg_base)
+            .border(1.0, c.border_weak)
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .child(
+                col()
+                    .gap(2.0)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(
+                        text(inst.name.clone())
+                            .font(k.ty.ui_medium)
+                            .color(c.text_base),
+                    )
+                    .child(
+                        text(preview)
+                            .font(k.ty.small)
+                            .color(c.text_muted)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                row()
+                    .gap(4.0)
+                    .center_y()
+                    .child(
+                        Button::new("Edit")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut AppState| {
+                                if let Some(item) = s.settings.custom_instructions.get(idx) {
+                                    s.instruction_name_edit = TextEdit::new(item.name.clone());
+                                    s.instruction_body_edit = TextEdit::new(item.content.clone());
+                                    s.modal = ActiveModal::InstructionEditor { index: Some(idx) };
+                                }
+                            })
+                            .build(k)
+                            .key(format!("edit-inst-{idx}")),
+                    )
+                    .children(if s.settings.custom_instructions.len() > 1 {
+                        Some(
+                            IconButton::new(&icons::TRASH)
+                                .variant(IconButtonVariant::GhostMuted)
+                                .control_size(ControlSize::Small)
+                                .help("Remove instruction")
+                                .on_press(move |s: &mut AppState| {
+                                    if idx < s.settings.custom_instructions.len() {
+                                        s.settings.custom_instructions.remove(idx);
+                                        let _ = save_app_settings(&s.settings);
+                                    }
+                                })
+                                .build(k)
+                                .key(format!("del-inst-{idx}")),
+                        )
+                    } else {
+                        None
+                    }),
+            );
+        inst_list = inst_list.child(row_el);
+    }
+
+    let instructions_card = section_card(
+        k,
+        "instructions-card",
+        "Custom Reviewer Instructions",
+        "Stored in `~/.config/reviewer-agent/reviewer-instructions.json` and appended to the AI system prompt.",
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(inst_list)
+            .child(
+                row().child(
+                    Button::new("Add Instruction Set")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::PLUS)
+                        .on_press(|s: &mut AppState| {
+                            s.instruction_name_edit = TextEdit::new("Security & Correctness");
+                            s.instruction_body_edit = TextEdit::new(
+                                "- Check for authorization bypasses and unvalidated inputs.\n- Verify error propagation and resource cleanup.",
+                            );
+                            s.modal = ActiveModal::InstructionEditor { index: None };
+                        })
+                        .build(k)
+                        .key("add-instruction-btn"),
+                ),
+            ),
+    );
+
+    // 5. GitHub CLI & Local Cache Card
+    let gh_status_text = if s.auth.authenticated {
+        format!(
+            "Authenticated as @{}",
+            s.auth.username.as_deref().unwrap_or("user")
+        )
+    } else if !s.auth.cli_installed {
+        "GitHub CLI (`gh`) not found in PATH".to_string()
+    } else {
+        s.auth
+            .error
+            .clone()
+            .unwrap_or_else(|| "Not signed in to GitHub CLI".to_string())
+    };
+
+    let storage_card = section_card(
+        k,
+        "storage-auth-card",
+        "GitHub CLI & Local Cache",
+        "Manage GitHub authentication and local PR diff / review caches.",
+        col()
+            .w_full()
+            .gap(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .padding(10.0)
+                    .radius(k.radius.sm)
+                    .fill(c.bg_base)
+                    .border(1.0, c.border_weak)
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .center_y()
+                            .child(icon(&icons::GITHUB, 16.0).color(c.icon_base))
+                            .child(
+                                text(gh_status_text)
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_base),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                Button::new("Re-check")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut AppState| {
+                                        s.auth_loading = true;
+                                        s.spawn_bg(|tx, waker| {
+                                            let auth = check_auth_status();
+                                            let _ = tx.send(BackgroundMsg::AuthChecked(auth));
+                                            if let Some(w) = waker {
+                                                w();
+                                            }
+                                        });
+                                    })
+                                    .build(k)
+                                    .key("settings-recheck-gh"),
+                            )
+                            .children(if !s.auth.authenticated {
+                                Some(
+                                    Button::new("Sign in with GitHub")
+                                        .variant(ButtonVariant::Submit)
+                                        .control_size(ControlSize::Small)
+                                        .on_press(|s: &mut AppState| s.trigger_github_login())
+                                        .build(k)
+                                        .key("settings-gh-login"),
+                                )
+                            } else {
+                                None
+                            }),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .padding(10.0)
+                    .radius(k.radius.sm)
+                    .fill(c.bg_base)
+                    .border(1.0, c.border_weak)
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        col()
+                            .gap(2.0)
+                            .child(
+                                text("Cached PRs & Generated Reviews")
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_base),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} PR details · {} diffs · {} saved AI reviews",
+                                    s.cache_stats.pull_request_details,
+                                    s.cache_stats.pull_request_diffs,
+                                    s.cache_stats.generated_reviews
+                                ))
+                                .font(k.ty.small)
+                                .color(c.text_muted),
+                            ),
+                    )
+                    .child(
+                        Button::new("Clear Cache")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .icon(&icons::TRASH)
+                            .on_press(|s: &mut AppState| {
+                                s.modal = ActiveModal::ConfirmClearCache;
+                            })
+                            .build(k)
+                            .key("settings-clear-cache"),
+                    ),
+            ),
+    );
+
+    let body = scroll_y(
+        col()
+            .key("settings-scroll-inner")
+            .w_full()
+            .padding(24.0)
+            .items_center()
+            .child(
+                col()
+                    .w_full()
+                    .max_w(720.0)
+                    .gap(16.0)
+                    .child(appearance_card)
+                    .child(agent_card)
+                    .child(preferences_card)
+                    .child(instructions_card)
+                    .child(storage_card),
+            ),
+    )
+    .key("settings-scroll")
+    .w_full()
+    .h_full()
+    .min_h(0.0);
+
+    Page::new(body)
+        .title("Settings")
+        .leading(back)
+        .trailing(save_btn)
+        .titlebar_inset(inset)
+        .frame_inset(8.0)
+        .toolbar_in_panel()
+        .build(k)
+}
+
+fn section_card(k: &Kit, key: &str, title: &str, subtitle: &str, body: El) -> El {
+    let c = &k.c;
+    col()
+        .key(key)
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(
+            col()
+                .gap(2.0)
+                .child(text(title.to_string()).font(k.ty.body_medium).color(c.text_base))
+                .child(
+                    text(subtitle.to_string())
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                ),
+        )
+        .child(body)
+}

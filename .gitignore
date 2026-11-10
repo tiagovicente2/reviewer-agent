@@ -1,7 +1,7 @@
-node_modules/
-build/
-dist/
+target/
 artifacts/
-styled-system/
-styled-system-studio/
-*.tsbuildinfo
+.cargo/config.toml
+*.png
+!assets/*.png
+!icon.iconset/*.png
+.DS_Store

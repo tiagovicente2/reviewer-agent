@@ -1,0 +1,346 @@
+use rune::{col, icon, row, text, El, Tx};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, SegmentedControl,
+};
+use rune_theme_opencode::icons;
+
+use crate::github::check_auth_status;
+use crate::model::{CodeAgent, ColorMode, ReviewLanguage, Tone};
+use crate::state::{AppState, BackgroundMsg, Screen};
+use crate::storage::save_app_settings;
+
+pub fn view(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+
+    let step_labels = ["1. GitHub CLI", "2. Coding Agent", "3. Preferences"];
+    let step_seg = SegmentedControl::new(&step_labels, Some(s.onboarding_step.min(2)))
+        .label("Onboarding progress")
+        .width(None)
+        .on_pick(|s: &mut AppState, idx, _| {
+            s.onboarding_step = idx;
+        })
+        .build(k)
+        .key("onboarding-steps");
+
+    let step_body = match s.onboarding_step {
+        0 => render_github_step(s, k),
+        1 => render_agent_step(s, k),
+        _ => render_preferences_step(s, k),
+    };
+
+    let nav_row = row()
+        .w_full()
+        .pt(12.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak)
+        .center_y()
+        .justify_between()
+        .child(if s.onboarding_step > 0 {
+            Button::new("Previous")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| {
+                    s.onboarding_step = s.onboarding_step.saturating_sub(1);
+                })
+                .build(k)
+                .key("onboarding-prev")
+        } else {
+            Button::new("Skip Setup")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    finish_onboarding(s, tx);
+                })
+                .build(k)
+                .key("onboarding-skip")
+        })
+        .child(if s.onboarding_step < 2 {
+            Button::new("Continue")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| {
+                    s.onboarding_step = (s.onboarding_step + 1).min(2);
+                })
+                .build(k)
+                .key("onboarding-next")
+        } else {
+            Button::new("Enter Workspace")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::CHECK)
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    finish_onboarding(s, tx);
+                })
+                .build(k)
+                .key("onboarding-finish")
+        });
+
+    let wizard_card = col()
+        .key("onboarding-card")
+        .w_full()
+        .max_w(580.0)
+        .padding(24.0)
+        .gap(18.0)
+        .radius(k.radius.lg)
+        .fill(c.layer_01)
+        .border(1.0, c.border_base)
+        .child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(icon(&icons::REVIEW, 22.0).color(c.text_accent))
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(
+                            text("Welcome to Reviewer Agent")
+                                .font(k.ty.body_medium)
+                                .color(c.text_base),
+                        )
+                        .child(
+                            text("Native Rune pull request review workspace powered by your local coding agents.")
+                                .font(k.ty.small)
+                                .color(c.text_muted),
+                        ),
+                ),
+        )
+        .child(step_seg)
+        .child(step_body)
+        .child(nav_row);
+
+    col()
+        .key("onboarding-screen")
+        .w_full()
+        .h_full()
+        .padding(24.0)
+        .center()
+        .fill(c.page)
+        .child(wizard_card)
+}
+
+fn render_github_step(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let status_badge = if s.auth.authenticated {
+        Badge::new(format!(
+            "Signed in as @{}",
+            s.auth.username.as_deref().unwrap_or("user")
+        ))
+        .variant(BadgeVariant::Accent)
+        .build(k)
+    } else if !s.auth.cli_installed {
+        Badge::new("gh CLI missing")
+            .variant(BadgeVariant::Subtle)
+            .build(k)
+    } else {
+        Badge::new("Authentication required")
+            .variant(BadgeVariant::Neutral)
+            .build(k)
+    };
+
+    col()
+        .key("onboarding-step-gh")
+        .w_full()
+        .gap(12.0)
+        .child(
+            text("Connect GitHub CLI (`gh`)")
+                .font(k.ty.ui_medium)
+                .color(c.text_base),
+        )
+        .child(
+            text("Reviewer Agent uses your local `gh` session to fetch review requests, unified diffs, and publish inline comments.")
+                .font(k.ty.ui)
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .padding(14.0)
+                .radius(k.radius.md)
+                .fill(c.bg_base)
+                .border(1.0, c.border_weak)
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(icon(&icons::GITHUB, 18.0).color(c.icon_base))
+                        .child(status_badge),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            Button::new("Re-check")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(|s: &mut AppState| {
+                                    s.spawn_bg(|tx, waker| {
+                                        let auth = check_auth_status();
+                                        let _ = tx.send(BackgroundMsg::AuthChecked(auth));
+                                        if let Some(w) = waker {
+                                            w();
+                                        }
+                                    });
+                                })
+                                .build(k),
+                        )
+                        .children(if !s.auth.authenticated {
+                            Some(
+                                Button::new("Sign in with Browser")
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut AppState| s.trigger_github_login())
+                                    .build(k),
+                            )
+                        } else {
+                            None
+                        }),
+                ),
+        )
+}
+
+fn render_agent_step(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mut list = col().w_full().gap(8.0);
+    for agent in CodeAgent::ALL {
+        let selected = s.settings.code_agent == agent;
+        let avail = s.agents.iter().find(|a| a.id == agent);
+        let ready = avail.is_some_and(|a| a.ready);
+
+        list = list.child(
+            row()
+                .key(format!("ob-agent-{}", agent.as_str()))
+                .role("button")
+                .label(agent.label())
+                .w_full()
+                .padding(12.0)
+                .radius(k.radius.sm)
+                .fill(if selected { c.layer_02 } else { c.bg_base })
+                .border(
+                    1.0,
+                    if selected {
+                        c.border_focus
+                    } else {
+                        c.border_weak
+                    },
+                )
+                .hover(c.hover)
+                .center_y()
+                .justify_between()
+                .on_press(move |s: &mut AppState| s.select_code_agent(agent))
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(
+                            text(agent.label())
+                                .font(k.ty.ui_medium)
+                                .color(c.text_base),
+                        )
+                        .child(
+                            text(agent.description())
+                                .font(k.ty.small)
+                                .color(c.text_muted),
+                        ),
+                )
+                .child(
+                    Badge::new(if ready { "Ready" } else { "Configure CLI" })
+                        .variant(if ready {
+                            BadgeVariant::Accent
+                        } else {
+                            BadgeVariant::Subtle
+                        })
+                        .build(k),
+                ),
+        );
+    }
+
+    col()
+        .key("onboarding-step-agent")
+        .w_full()
+        .gap(10.0)
+        .child(
+            text("Choose Your Coding Agent")
+                .font(k.ty.ui_medium)
+                .color(c.text_base),
+        )
+        .child(list)
+}
+
+fn render_preferences_step(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let color_idx = match s.settings.color_mode {
+        ColorMode::System => Some(0),
+        ColorMode::Light => Some(1),
+        ColorMode::Dark => Some(2),
+    };
+    let color_seg = SegmentedControl::new(&["System", "Light", "Dark"], color_idx)
+        .label("Color mode")
+        .width(None)
+        .on_pick(|s: &mut AppState, idx, _| {
+            s.settings.color_mode = match idx {
+                1 => ColorMode::Light,
+                2 => ColorMode::Dark,
+                _ => ColorMode::System,
+            };
+        })
+        .build(k);
+
+    let mut lang_row = row().w_full().gap(6.0).flex_wrap();
+    for lang in ReviewLanguage::ALL {
+        let active = s.settings.review_language == lang;
+        lang_row = lang_row.child(
+            Button::new(lang.label())
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.settings.review_language = lang;
+                })
+                .build(k),
+        );
+    }
+
+    col()
+        .key("onboarding-step-prefs")
+        .w_full()
+        .gap(14.0)
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Appearance")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(color_seg),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Review Output Language")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(lang_row),
+        )
+}
+
+fn finish_onboarding(s: &mut AppState, tx: &mut Tx) {
+    s.settings.onboarding_complete = true;
+    let _ = save_app_settings(&s.settings);
+    s.screen = Screen::Workspace;
+    s.push_toast(
+        Tone::Success,
+        "Workspace ready",
+        Some("Select a pull request or press ⌘R to refresh your inbox.".into()),
+        tx,
+    );
+}

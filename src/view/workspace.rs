@@ -1,0 +1,425 @@
+use rune::{col, el, icon, row, text, El, Tx};
+use rune_kit::shell::{self, Toolbar};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
+    SegmentedControl,
+};
+use rune_theme_opencode::icons;
+
+use crate::model::{TranscriptEntry, TranscriptKind};
+use crate::process::open_external_url;
+use crate::state::{AppState, WorkspaceTab};
+use crate::view::{changes, mono_small, overview, review_tab, scroll_y, severity_pill, verdict_pill};
+
+pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
+    let title = match &s.active_pr {
+        Some(pr) => format!("{} #{}", pr.repo, pr.pull_request_number),
+        None => "Reviewer Agent".to_string(),
+    };
+
+    let is_generating = s.review_generating_key.is_some();
+    let review_btn_label = if is_generating {
+        "Reviewing..."
+    } else if s.active_review.is_some() {
+        "Re-run AI Review"
+    } else {
+        "Run AI Review"
+    };
+
+    let mut actions = row().gap(6.0).center_y();
+
+    if let Some(pr) = &s.active_pr {
+        let url = pr.url.clone();
+        let repo = pr.repo.clone();
+        let num = pr.pull_request_number;
+
+        actions = actions
+            .child(
+                IconButton::new(&icons::REFRESH)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .help("Refresh pull request details & diff")
+                    .on_press(move |s: &mut AppState| {
+                        s.select_pull_request(&repo, num, true);
+                    })
+                    .build(k)
+                    .key("toolbar-refresh-pr"),
+            )
+            .child(
+                IconButton::new(&icons::SQUARE_ARROW_TOP_RIGHT)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Regular)
+                    .help("Open pull request on GitHub")
+                    .on_press(move |_: &mut AppState| {
+                        let _ = open_external_url(&url);
+                    })
+                    .build(k)
+                    .key("toolbar-open-github"),
+            );
+    }
+
+    if s.active_review.is_some() {
+        actions = actions.child(
+            IconButton::new(&icons::DOWNLOAD)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .help("Export AI review as Markdown (.md)")
+                .on_press(|s: &mut AppState| s.trigger_export_review())
+                .build(k)
+                .key("toolbar-export-md"),
+        );
+    }
+
+    actions = actions
+        .child(
+            Button::new(review_btn_label)
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::BRAIN)
+                .disabled(s.active_pr.is_none() || is_generating)
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    s.start_generate_review(tx);
+                })
+                .build(k)
+                .key("toolbar-run-review"),
+        )
+        .child(
+            IconButton::new(&shell::INSPECTOR)
+                .variant(IconButtonVariant::GhostMuted)
+                .expanded(s.inspector.is_open())
+                .help(if s.inspector.is_open() {
+                    "Hide inspector (⌥⌘I)"
+                } else {
+                    "Show inspector (⌥⌘I)"
+                })
+                .on_press(|s: &mut AppState| s.inspector.toggle())
+                .build(k)
+                .key("toolbar-inspector-toggle"),
+        );
+
+    Toolbar::new().title(title).trailing(actions)
+}
+
+pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = &k.c;
+
+    if s.pr_loading && s.active_pr.is_none() {
+        return col()
+            .key("workspace-loading")
+            .w_full()
+            .h_full()
+            .center()
+            .gap(8.0)
+            .child(
+                text("Loading pull request details and unified diff...")
+                    .font(k.ty.body_medium)
+                    .color(c.text_base),
+            )
+            .child(
+                text("Fetching metadata via GitHub CLI (`gh`).")
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+            );
+    }
+
+    let Some(pr) = &s.active_pr else {
+        return col()
+            .key("workspace-empty")
+            .w_full()
+            .h_full()
+            .center()
+            .gap(10.0)
+            .padding(24.0)
+            .child(icon(&icons::REVIEW, 28.0).color(c.icon_muted))
+            .child(
+                text("Select a pull request to begin review")
+                    .font(k.ty.body_medium)
+                    .color(c.text_base),
+            )
+            .child(
+                text("Choose a PR from the inbox on the left or paste a GitHub PR URL into the search bar.")
+                    .font(k.ty.ui)
+                    .color(c.text_muted),
+            );
+    };
+
+    // Sub-header with PR title, branches, diff stats, and WorkspaceTab SegmentedControl
+    let findings_count = s
+        .active_review
+        .as_ref()
+        .map(|r| r.findings.len())
+        .unwrap_or(0);
+    let tab_labels = [
+        "Overview".to_string(),
+        format!("Changes ({})", pr.changed_files_count),
+        if findings_count > 0 {
+            format!("AI Review ({findings_count})")
+        } else {
+            "AI Review".to_string()
+        },
+    ];
+    let selected_tab = match s.active_tab {
+        WorkspaceTab::Overview => Some(0),
+        WorkspaceTab::Changes => Some(1),
+        WorkspaceTab::Review => Some(2),
+    };
+
+    let tab_switcher = SegmentedControl::new(&tab_labels, selected_tab)
+        .label("Workspace view")
+        .width(Some(320.0))
+        .on_pick(|s: &mut AppState, idx, _| {
+            s.active_tab = match idx {
+                0 => WorkspaceTab::Overview,
+                2 => WorkspaceTab::Review,
+                _ => WorkspaceTab::Changes,
+            };
+        })
+        .build(k)
+        .key("workspace-tabs");
+
+    let mut meta_row = row()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Badge::new(if pr.is_draft {
+                "DRAFT"
+            } else {
+                pr.state.as_str()
+            })
+            .variant(if pr.is_draft {
+                BadgeVariant::Subtle
+            } else {
+                BadgeVariant::Neutral
+            })
+            .build(k),
+        )
+        .child(
+            text(format!("@{}", pr.author))
+                .font(k.ty.small_medium)
+                .color(c.text_muted),
+        )
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .px(6.0)
+                .h(20.0)
+                .radius(4.0)
+                .fill(c.layer_02)
+                .child(icon(&icons::BRANCH, 12.0).color(c.icon_muted))
+                .child(
+                    text(format!("{} → {}", pr.head_ref_name, pr.base_ref_name))
+                        .font(mono_small(k))
+                        .color(c.text_base),
+                ),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(format!("+{}", pr.additions))
+                        .font(mono_small(k))
+                        .color(c.success.fg),
+                )
+                .child(
+                    text(format!("\u{2212}{}", pr.deletions))
+                        .font(mono_small(k))
+                        .color(c.danger.fg),
+                ),
+        );
+
+    if let Some(review) = &s.active_review {
+        meta_row = meta_row
+            .child(verdict_pill(k, review.verdict_recommendation))
+            .child(severity_pill(k, review.severity));
+    }
+
+    let subheader = col()
+        .key("pr-subheader")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .fill(c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak)
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    text(pr.title.clone())
+                        .font(k.ty.body_medium)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(tab_switcher),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(meta_row)
+                .child(
+                    Button::new(if s.activity_drawer_open {
+                        "Hide Agent Activity"
+                    } else if s.review_generating_key.is_some() {
+                        "Streaming Activity..."
+                    } else {
+                        "Agent Transcript"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::TERMINAL)
+                    .on_press(|s: &mut AppState| {
+                        s.activity_drawer_open = !s.activity_drawer_open;
+                    })
+                    .build(k)
+                    .key("toggle-activity-drawer"),
+                ),
+        );
+
+    let body = match s.active_tab {
+        WorkspaceTab::Overview => overview::view(s, k),
+        WorkspaceTab::Changes => changes::view(s, k),
+        WorkspaceTab::Review => review_tab::view(s, k, layer),
+    };
+
+    let mut root = col()
+        .key("workspace-column")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .fill(c.bg_base)
+        .child(subheader)
+        .child(body.grow(1.0).min_h(0.0));
+
+    if s.activity_drawer_open || s.review_generating_key.is_some() {
+        root = root.child(activity_drawer(s, k));
+    }
+
+    root
+}
+
+fn activity_drawer(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let is_generating = s.review_generating_key.is_some();
+    let status_text = if is_generating {
+        format!(
+            "Streaming review with {} ({} bytes received)...",
+            s.settings.code_agent.label(),
+            s.review_stream_bytes
+        )
+    } else {
+        format!(
+            "Agent Transcript ({} steps)",
+            s.review_transcript.len()
+        )
+    };
+
+    let header = row()
+        .w_full()
+        .px(14.0)
+        .py(6.0)
+        .fill(c.layer_02)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak)
+        .center_y()
+        .justify_between()
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::TERMINAL, 14.0).color(if is_generating {
+                    c.text_accent
+                } else {
+                    c.icon_muted
+                }))
+                .child(text(status_text).font(k.ty.small_medium).color(c.text_base)),
+        )
+        .child(
+            IconButton::new(k.glyph.close)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .help("Close transcript drawer")
+                .on_press(|s: &mut AppState| s.activity_drawer_open = false)
+                .build(k)
+                .key("close-activity-drawer"),
+        );
+
+    let mut list = col().w_full().padding(12.0).gap(6.0);
+    if s.review_transcript.is_empty() {
+        list = list.child(
+            text("Waiting for agent stream events...")
+                .font(mono_small(k))
+                .color(c.text_faint),
+        );
+    } else {
+        for (idx, entry) in s.review_transcript.iter().enumerate() {
+            list = list.child(transcript_row(idx, entry, k));
+        }
+    }
+
+    col()
+        .key("activity-drawer")
+        .w_full()
+        .h(168.0)
+        .min_h(0.0)
+        .fill(c.layer_01)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
+        .child(header)
+        .child(scroll_y(list).grow(1.0).min_h(0.0))
+}
+
+fn transcript_row(idx: usize, entry: &TranscriptEntry, k: &Kit) -> El {
+    let c = &k.c;
+    let (tag, tag_color) = match &entry.kind {
+        TranscriptKind::Prompt => ("PROMPT", c.info.fg),
+        TranscriptKind::Status => ("STATUS", c.text_muted),
+        TranscriptKind::Thought => ("THINK", c.text_accent),
+        TranscriptKind::Check { .. } => ("CHECK", c.success.fg),
+        TranscriptKind::Finding { .. } => ("FINDING", c.warning.fg),
+        TranscriptKind::Summary => ("SUMMARY", c.success.fg),
+        TranscriptKind::Output => ("OUTPUT", c.text_muted),
+    };
+
+    let mut line = row()
+        .key(format!("tx-row-{idx}"))
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .child(
+            el().w(62.0).child(
+                text(tag)
+                    .font(mono_small(k))
+                    .color(tag_color),
+            ),
+        );
+
+    if let TranscriptKind::Check {
+        target: Some(target),
+    } = &entry.kind
+    {
+        line = line.child(
+            Badge::new(target.clone())
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        );
+    }
+
+    line.child(
+        text(entry.text.clone())
+            .font(k.ty.small)
+            .color(c.text_base)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .wrap(),
+    )
+}

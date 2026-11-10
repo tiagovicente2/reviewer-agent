@@ -1,0 +1,1693 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+use rune::{TextEdit, Tx, Waker};
+use rune_kit::diff::{self, Annotation, DiffMode, DiffState, FileDiff, LineRange, LineRef, Side};
+use rune_kit::shell::PaneState;
+use rune_kit::{FileNode, FileTree, TreeModel};
+
+use crate::agent::{
+    generate_review_streaming, list_agent_availability, list_available_models,
+};
+use crate::github::{
+    check_auth_status, get_pull_request_for_review, list_review_requests, publish_finding,
+    publish_inline_comment, search_pull_requests, start_github_login, submit_review,
+};
+use crate::model::{
+    AgentAvailability, AppSettings, CacheStats, ChangedFile, CodeAgent,
+    ErrorLogEntry, GeneratedReview, GitHubAuthState, GitHubPullRequestDetails,
+    GitHubPullRequestReview, GitHubPullRequestReviewRequest, GitHubPullRequestReviewThread,
+    GitHubPullRequestSummary, GitHubThreadComment, InboxFilter, ModelListResult, ModelOption,
+    ReviewFinding, ReviewFindingPublication, ReviewRequestType, ReviewSeverity,
+    ReviewSubmitEvent, SearchMode, Tone, TranscriptEntry, TranscriptKind, VerdictRecommendation,
+};
+use crate::policy::reconcile_published_findings;
+use crate::storage::{
+    clear_all_caches, export_review_to_file, load_app_settings, load_cache_stats,
+    now_iso_timestamp, save_app_settings, ReviewStore,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Screen {
+    #[default]
+    Workspace,
+    Settings,
+    Onboarding,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceTab {
+    Overview,
+    #[default]
+    Changes,
+    Review,
+}
+
+impl WorkspaceTab {
+    pub const ALL: [Self; 3] = [Self::Overview, Self::Changes, Self::Review];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Changes => "Changes",
+            Self::Review => "AI Review",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InspectorTab {
+    #[default]
+    Files,
+    Findings,
+    Reviewers,
+}
+
+impl InspectorTab {
+    pub const ALL: [Self; 3] = [Self::Files, Self::Findings, Self::Reviewers];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Files => "Files",
+            Self::Findings => "Findings",
+            Self::Reviewers => "Reviewers",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FindingFilter {
+    #[default]
+    All,
+    Actionable,
+    CriticalHigh,
+    Published,
+}
+
+impl FindingFilter {
+    pub const ALL: [Self; 4] = [
+        Self::All,
+        Self::Actionable,
+        Self::CriticalHigh,
+        Self::Published,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Actionable => "Actionable",
+            Self::CriticalHigh => "Critical & High",
+            Self::Published => "Published",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ActiveModal {
+    #[default]
+    None,
+    ConfirmSubmitReview {
+        event: ReviewSubmitEvent,
+    },
+    ConfirmClearCache,
+    InstructionEditor {
+        index: Option<usize>,
+    },
+    ErrorLog,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToastItem {
+    pub id: u64,
+    pub tone: Tone,
+    pub title: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FileMeta {
+    pub path: String,
+    pub file_idx: usize,
+    pub additions: u32,
+    pub deletions: u32,
+    pub findings_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum InlineComposerTarget {
+    NewComment { file_idx: usize, range: LineRange },
+    EditFinding { finding_id: String },
+}
+
+pub enum BackgroundMsg {
+    Bootstrapped {
+        auth: GitHubAuthState,
+        agents: Vec<AgentAvailability>,
+        models: ModelListResult,
+        prs: Result<Vec<GitHubPullRequestSummary>, String>,
+        cache_stats: CacheStats,
+    },
+    AuthChecked(GitHubAuthState),
+    AgentStatusRefreshed {
+        agents: Vec<AgentAvailability>,
+        models: ModelListResult,
+    },
+    ModelsLoaded {
+        agent: CodeAgent,
+        result: ModelListResult,
+    },
+    InboxLoaded(Result<Vec<GitHubPullRequestSummary>, String>),
+    SearchCompleted {
+        query: String,
+        result: Result<Vec<GitHubPullRequestSummary>, String>,
+    },
+    PrLoaded {
+        repo: String,
+        number: u64,
+        result: Result<GitHubPullRequestDetails, String>,
+        saved_review: Option<GeneratedReview>,
+    },
+    ReviewProgress {
+        key: String,
+        entry: TranscriptEntry,
+        raw_len: usize,
+    },
+    ReviewFinished {
+        key: String,
+        result: Result<GeneratedReview, String>,
+    },
+    FindingPublished {
+        key: String,
+        finding_id: String,
+        result: Result<ReviewFindingPublication, String>,
+    },
+    InlineCommentPublished {
+        key: String,
+        file_path: String,
+        line: u32,
+        body: String,
+        result: Result<Option<String>, String>,
+    },
+    ReviewSubmitted {
+        key: String,
+        event: ReviewSubmitEvent,
+        result: Result<Vec<(String, ReviewFindingPublication)>, String>,
+    },
+    ReviewExported(Result<PathBuf, String>),
+    CacheCleared(Result<CacheStats, String>),
+}
+
+pub struct AppState {
+    // Shell & layout panes
+    pub screen: Screen,
+    pub sidebar: PaneState,
+    pub inspector: PaneState,
+    pub active_tab: WorkspaceTab,
+    pub inspector_tab: InspectorTab,
+    pub activity_drawer_open: bool,
+
+    // Settings & Onboarding
+    pub settings: AppSettings,
+    pub settings_export_dir_edit: TextEdit,
+    pub settings_model_edit: TextEdit,
+    pub instruction_name_edit: TextEdit,
+    pub instruction_body_edit: TextEdit,
+    pub onboarding_step: usize,
+
+    // Auth & Agent state
+    pub auth: GitHubAuthState,
+    pub auth_loading: bool,
+    pub agents: Vec<AgentAvailability>,
+    pub models: Vec<ModelOption>,
+    pub models_warning: Option<String>,
+    pub models_loading: bool,
+
+    // Inbox & Search
+    pub inbox_prs: Vec<GitHubPullRequestSummary>,
+    pub search_results: Option<Vec<GitHubPullRequestSummary>>,
+    pub inbox_loading: bool,
+    pub search_loading: bool,
+    pub inbox_filter: InboxFilter,
+    pub search_mode: SearchMode,
+    pub search_edit: TextEdit,
+    pub selected_pr_key: Option<String>,
+
+    // Active Pull Request & Diff
+    pub pr_loading: bool,
+    pub pr_error: Option<String>,
+    pub active_pr: Option<GitHubPullRequestDetails>,
+    pub diff: DiffState,
+    pub file_tree: TreeModel<FileNode<FileMeta>>,
+
+    // AI Review & Streaming
+    pub active_review: Option<GeneratedReview>,
+    pub review_generating_key: Option<String>,
+    pub review_transcript: Vec<TranscriptEntry>,
+    pub review_stream_bytes: usize,
+    pub finding_filter: FindingFilter,
+    pub review_body_edit: TextEdit,
+    pub publishing_finding_ids: Vec<String>,
+    pub submitting_review: bool,
+
+    // Inline Diff Composer / Editor
+    pub inline_composer: Option<InlineComposerTarget>,
+    pub inline_comment_edit: TextEdit,
+    pub inline_submitting: bool,
+
+    // Modals, Toasts, Cache & Diagnostics
+    pub modal: ActiveModal,
+    pub toasts: Vec<ToastItem>,
+    pub next_toast_id: u64,
+    pub cache_stats: CacheStats,
+    pub error_log: Vec<ErrorLogEntry>,
+    pub next_error_id: u64,
+
+    // Background communication
+    pub bg_tx: Sender<BackgroundMsg>,
+    pub bg_rx: Receiver<BackgroundMsg>,
+    pub waker: Option<Waker>,
+    pub is_headless_scene: bool,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let settings = load_app_settings();
+        let screen = if settings.onboarding_complete {
+            Screen::Workspace
+        } else {
+            Screen::Onboarding
+        };
+
+        let settings_export_dir_edit = TextEdit::new(
+            settings
+                .review_export_directory
+                .clone()
+                .unwrap_or_default(),
+        );
+        let settings_model_edit =
+            TextEdit::new(settings.model.clone().unwrap_or_default());
+
+        let mut s = Self {
+            screen,
+            sidebar: PaneState::new(280.0).range(220.0, 400.0),
+            inspector: PaneState::new(280.0).range(220.0, 420.0),
+            active_tab: WorkspaceTab::Changes,
+            inspector_tab: InspectorTab::Files,
+            activity_drawer_open: false,
+
+            settings,
+            settings_export_dir_edit,
+            settings_model_edit,
+            instruction_name_edit: TextEdit::new(""),
+            instruction_body_edit: TextEdit::new(""),
+            onboarding_step: 0,
+
+            auth: GitHubAuthState {
+                cli_installed: true,
+                authenticated: false,
+                username: None,
+                error: None,
+            },
+            auth_loading: true,
+            agents: Vec::new(),
+            models: Vec::new(),
+            models_warning: None,
+            models_loading: false,
+
+            inbox_prs: Vec::new(),
+            search_results: None,
+            inbox_loading: true,
+            search_loading: false,
+            inbox_filter: InboxFilter::All,
+            search_mode: SearchMode::Smart,
+            search_edit: TextEdit::new(""),
+            selected_pr_key: None,
+
+            pr_loading: false,
+            pr_error: None,
+            active_pr: None,
+            diff: DiffState::default(),
+            file_tree: FileTree::new().build(std::iter::empty::<(&str, FileMeta)>()),
+
+            active_review: None,
+            review_generating_key: None,
+            review_transcript: Vec::new(),
+            review_stream_bytes: 0,
+            finding_filter: FindingFilter::All,
+            review_body_edit: TextEdit::new(""),
+            publishing_finding_ids: Vec::new(),
+            submitting_review: false,
+
+            inline_composer: None,
+            inline_comment_edit: TextEdit::new(""),
+            inline_submitting: false,
+
+            modal: ActiveModal::None,
+            toasts: Vec::new(),
+            next_toast_id: 1,
+            cache_stats: CacheStats::default(),
+            error_log: Vec::new(),
+            next_error_id: 1,
+
+            bg_tx,
+            bg_rx,
+            waker: None,
+            is_headless_scene: false,
+        };
+
+        // Populate rich default demo data so the workspace is immediately inspectable
+        // even before live GitHub CLI responses arrive or when running headless snapshots.
+        s.load_demo_scene("changes");
+        // Restore user screen preference if not overridden by --scene
+        if !s.settings.onboarding_complete {
+            s.screen = Screen::Onboarding;
+        } else {
+            s.screen = Screen::Workspace;
+        }
+        s
+    }
+}
+
+impl AppState {
+    pub fn push_toast(
+        &mut self,
+        tone: Tone,
+        title: impl Into<String>,
+        description: Option<String>,
+        tx: &mut Tx,
+    ) {
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        self.toasts.push(ToastItem {
+            id,
+            tone,
+            title: title.into(),
+            description,
+        });
+        if self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+        let _ = tx;
+    }
+
+    pub fn log_error(&mut self, context: impl Into<String>, message: impl Into<String>) {
+        let id = self.next_error_id;
+        self.next_error_id += 1;
+        self.error_log.insert(
+            0,
+            ErrorLogEntry {
+                id,
+                context: context.into(),
+                message: message.into(),
+                timestamp: now_iso_timestamp(),
+            },
+        );
+        if self.error_log.len() > 50 {
+            self.error_log.truncate(50);
+        }
+    }
+
+    pub fn spawn_bg<F>(&self, job: F)
+    where
+        F: FnOnce(Sender<BackgroundMsg>, Option<Waker>) + Send + 'static,
+    {
+        let tx = self.bg_tx.clone();
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            job(tx, waker);
+        });
+    }
+
+    pub fn start_bootstrap(&mut self) {
+        if self.is_headless_scene {
+            return;
+        }
+        self.auth_loading = true;
+        self.inbox_loading = true;
+        let active_agent = self.settings.code_agent;
+        self.spawn_bg(move |tx, waker| {
+            let auth = check_auth_status();
+            let agents = list_agent_availability();
+            let models = list_available_models(active_agent);
+            let prs = if auth.authenticated {
+                list_review_requests()
+            } else {
+                Ok(Vec::new())
+            };
+            let cache_stats = load_cache_stats();
+            let _ = tx.send(BackgroundMsg::Bootstrapped {
+                auth,
+                agents,
+                models,
+                prs,
+                cache_stats,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn refresh_inbox(&mut self) {
+        self.inbox_loading = true;
+        self.search_results = None;
+        self.spawn_bg(|tx, waker| {
+            let res = list_review_requests();
+            let _ = tx.send(BackgroundMsg::InboxLoaded(res));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn run_search(&mut self) {
+        let query = self.search_edit.text.trim().to_string();
+        if query.is_empty() {
+            self.search_results = None;
+            return;
+        }
+        let mode = self.search_mode;
+        self.search_loading = true;
+        self.spawn_bg(move |tx, waker| {
+            let result = search_pull_requests(&query, mode);
+            let _ = tx.send(BackgroundMsg::SearchCompleted { query, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn select_pull_request(&mut self, repo: &str, number: u64, force_refresh: bool) {
+        let key = format!("{repo}#{number}");
+        self.selected_pr_key = Some(key);
+        self.pr_loading = true;
+        self.pr_error = None;
+        self.inline_composer = None;
+
+        let repo_owned = repo.to_string();
+        self.spawn_bg(move |tx, waker| {
+            let result = get_pull_request_for_review(&repo_owned, number, force_refresh);
+            let saved_review = match &result {
+                Ok(details) => {
+                    let store = ReviewStore::default();
+                    store
+                        .get_saved_review(&details.repo, details.pull_request_number, &details.head_sha)
+                        .or_else(|| {
+                            store.get_latest_review_for_pr(&details.repo, details.pull_request_number)
+                        })
+                        .map(|mut r| {
+                            r.findings =
+                                reconcile_published_findings(&r.findings, &details.review_threads);
+                            r
+                        })
+                }
+                Err(_) => None,
+            };
+            let _ = tx.send(BackgroundMsg::PrLoaded {
+                repo: repo_owned,
+                number,
+                result,
+                saved_review,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn start_generate_review(&mut self, tx: &mut Tx) {
+        let Some(details) = self.active_pr.clone() else {
+            return;
+        };
+        if self.review_generating_key.is_some() {
+            return;
+        }
+        let key = details.pr_key();
+        self.review_generating_key = Some(key.clone());
+        self.review_transcript.clear();
+        self.review_stream_bytes = 0;
+        self.activity_drawer_open = true;
+
+        let settings = self.settings.clone();
+        self.push_toast(
+            Tone::Info,
+            format!("Starting AI review with {}", settings.code_agent.label()),
+            Some(format!("Analyzing {}#{}", details.repo, details.pull_request_number)),
+            tx,
+        );
+
+        self.spawn_bg(move |bg_tx, waker| {
+            let progress_tx = bg_tx.clone();
+            let progress_waker = waker.clone();
+            let progress_key = key.clone();
+
+            let result = generate_review_streaming(&details, &settings, move |entry, raw| {
+                let _ = progress_tx.send(BackgroundMsg::ReviewProgress {
+                    key: progress_key.clone(),
+                    entry,
+                    raw_len: raw.len(),
+                });
+                if let Some(w) = &progress_waker {
+                    w();
+                }
+            });
+
+            let _ = bg_tx.send(BackgroundMsg::ReviewFinished { key, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn trigger_publish_finding(&mut self, finding_id: &str, custom_body: Option<String>) {
+        let Some(details) = self.active_pr.clone() else {
+            return;
+        };
+        let Some(review) = &self.active_review else {
+            return;
+        };
+        let Some(finding) = review.findings.iter().find(|f| f.id == finding_id).cloned() else {
+            return;
+        };
+        if self.publishing_finding_ids.contains(&finding.id) {
+            return;
+        }
+        self.publishing_finding_ids.push(finding.id.clone());
+        let key = details.pr_key();
+        let f_id = finding.id.clone();
+
+        self.spawn_bg(move |tx, waker| {
+            let result = publish_finding(&details, &finding, custom_body.as_deref());
+            let _ = tx.send(BackgroundMsg::FindingPublished {
+                key,
+                finding_id: f_id,
+                result,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn trigger_publish_custom_inline_comment(&mut self) {
+        let Some(InlineComposerTarget::NewComment { file_idx, range }) =
+            self.inline_composer.clone()
+        else {
+            return;
+        };
+        let Some(details) = self.active_pr.clone() else {
+            return;
+        };
+        let Some(file_diff) = self.diff.files().get(file_idx) else {
+            return;
+        };
+        let file_path = file_diff.path().to_string();
+        let body = self.inline_comment_edit.text.trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+
+        let start_line = range.start.line.min(range.end.line);
+        let end_line = range.start.line.max(range.end.line);
+        let key = details.pr_key();
+        self.inline_submitting = true;
+
+        self.spawn_bg(move |tx, waker| {
+            let result = publish_inline_comment(
+                &details.repo,
+                details.pull_request_number,
+                &details.head_sha,
+                &file_path,
+                Some(start_line),
+                Some(end_line),
+                &body,
+            );
+            let _ = tx.send(BackgroundMsg::InlineCommentPublished {
+                key,
+                file_path,
+                line: end_line,
+                body,
+                result,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn trigger_submit_review(&mut self, event: ReviewSubmitEvent) {
+        let Some(details) = self.active_pr.clone() else {
+            return;
+        };
+        let findings = self
+            .active_review
+            .as_ref()
+            .map(|r| r.findings.clone())
+            .unwrap_or_default();
+        let body_text = self.review_body_edit.text.trim().to_string();
+        let key = details.pr_key();
+        self.submitting_review = true;
+        self.modal = ActiveModal::None;
+
+        self.spawn_bg(move |tx, waker| {
+            let body_opt = if body_text.is_empty() {
+                None
+            } else {
+                Some(body_text.as_str())
+            };
+            let result = submit_review(&details, event, body_opt, &findings);
+            let _ = tx.send(BackgroundMsg::ReviewSubmitted { key, event, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn trigger_export_review(&mut self) {
+        let Some(details) = self.active_pr.clone() else {
+            return;
+        };
+        let Some(review) = self.active_review.clone() else {
+            return;
+        };
+        let export_dir = self.settings.review_export_directory.clone();
+        self.spawn_bg(move |tx, waker| {
+            let res = export_review_to_file(&details, &review, export_dir.as_deref());
+            let _ = tx.send(BackgroundMsg::ReviewExported(res));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn drain_background(&mut self, tx: &mut Tx) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            changed = true;
+            match msg {
+                BackgroundMsg::Bootstrapped {
+                    auth,
+                    agents,
+                    models,
+                    prs,
+                    cache_stats,
+                } => {
+                    self.auth_loading = false;
+                    self.inbox_loading = false;
+                    self.auth = auth;
+                    self.agents = agents;
+                    self.models = models.models;
+                    self.models_warning = models.warning;
+                    self.cache_stats = cache_stats;
+
+                    match prs {
+                        Ok(list) => {
+                            if !list.is_empty() {
+                                self.inbox_prs = list;
+                                if self.active_pr.is_none() {
+                                    let first = self.inbox_prs[0].clone();
+                                    self.select_pull_request(&first.repo, first.number, false);
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.log_error("Inbox fetch", &err);
+                        }
+                    }
+                }
+                BackgroundMsg::AuthChecked(auth) => {
+                    self.auth_loading = false;
+                    let became_authed = auth.authenticated && !self.auth.authenticated;
+                    self.auth = auth;
+                    if became_authed {
+                        self.refresh_inbox();
+                    }
+                }
+                BackgroundMsg::AgentStatusRefreshed { agents, models } => {
+                    self.agents = agents;
+                    self.models = models.models;
+                    self.models_warning = models.warning;
+                    self.models_loading = false;
+                }
+                BackgroundMsg::ModelsLoaded { agent, result } => {
+                    if self.settings.code_agent == agent {
+                        self.models = result.models;
+                        self.models_warning = result.warning;
+                        self.models_loading = false;
+                    }
+                }
+                BackgroundMsg::InboxLoaded(res) => {
+                    self.inbox_loading = false;
+                    match res {
+                        Ok(list) => {
+                            self.inbox_prs = list;
+                        }
+                        Err(err) => {
+                            self.log_error("Refresh inbox", &err);
+                            self.push_toast(
+                                Tone::Error,
+                                "Failed to load PR inbox",
+                                Some(err),
+                                tx,
+                            );
+                        }
+                    }
+                }
+                BackgroundMsg::SearchCompleted { query, result } => {
+                    self.search_loading = false;
+                    match result {
+                        Ok(list) => {
+                            self.search_results = Some(list);
+                        }
+                        Err(err) => {
+                            self.log_error(format!("Search `{query}`"), &err);
+                            self.push_toast(Tone::Error, "PR search failed", Some(err), tx);
+                        }
+                    }
+                }
+                BackgroundMsg::PrLoaded {
+                    repo,
+                    number,
+                    result,
+                    saved_review,
+                } => {
+                    let key = format!("{repo}#{number}");
+                    if self.selected_pr_key.as_deref() != Some(&key) {
+                        continue;
+                    }
+                    self.pr_loading = false;
+                    match result {
+                        Ok(details) => {
+                            self.pr_error = None;
+                            self.apply_loaded_pr(details, saved_review);
+                            self.cache_stats = load_cache_stats();
+                        }
+                        Err(err) => {
+                            self.pr_error = Some(err.clone());
+                            self.log_error(format!("Load {key}"), &err);
+                            self.push_toast(
+                                Tone::Error,
+                                format!("Failed to load {key}"),
+                                Some(err),
+                                tx,
+                            );
+                        }
+                    }
+                }
+                BackgroundMsg::ReviewProgress {
+                    key,
+                    entry,
+                    raw_len,
+                } => {
+                    if self.review_generating_key.as_deref() == Some(&key) {
+                        self.review_transcript.push(entry);
+                        self.review_stream_bytes = raw_len;
+                    }
+                }
+                BackgroundMsg::ReviewFinished { key, result } => {
+                    if self.review_generating_key.as_deref() == Some(&key) {
+                        self.review_generating_key = None;
+                    }
+                    match result {
+                        Ok(review) => {
+                            let findings_len = review.findings.len();
+                            self.set_active_review(Some(review));
+                            self.cache_stats = load_cache_stats();
+                            self.push_toast(
+                                Tone::Success,
+                                "AI review ready",
+                                Some(format!("Identified {findings_len} finding(s) on {key}.")),
+                                tx,
+                            );
+                        }
+                        Err(err) => {
+                            self.log_error(format!("Generate review for {key}"), &err);
+                            self.push_toast(
+                                Tone::Error,
+                                "AI review generation failed",
+                                Some(err),
+                                tx,
+                            );
+                        }
+                    }
+                }
+                BackgroundMsg::FindingPublished {
+                    key,
+                    finding_id,
+                    result,
+                } => {
+                    self.publishing_finding_ids.retain(|id| id != &finding_id);
+                    match result {
+                        Ok(pub_state) => {
+                            if let Some(review) = &mut self.active_review {
+                                if let Some(f) =
+                                    review.findings.iter_mut().find(|f| f.id == finding_id)
+                                {
+                                    f.publication = Some(pub_state);
+                                }
+                                if let Some(details) = &self.active_pr {
+                                    if details.pr_key() == key && !details.head_sha.is_empty() {
+                                        let store = ReviewStore::default();
+                                        let _ = store.save_generated_review(
+                                            &details.repo,
+                                            details.pull_request_number,
+                                            &details.head_sha,
+                                            review,
+                                        );
+                                    }
+                                }
+                            }
+                            if matches!(
+                                &self.inline_composer,
+                                Some(InlineComposerTarget::EditFinding { finding_id: id }) if id == &finding_id
+                            ) {
+                                self.inline_composer = None;
+                            }
+                            self.rebuild_diff_annotations();
+                            self.push_toast(
+                                Tone::Success,
+                                "Inline comment published",
+                                Some("Posted comment to GitHub pull request.".into()),
+                                tx,
+                            );
+                        }
+                        Err(err) => {
+                            self.log_error("Publish inline finding", &err);
+                            self.push_toast(
+                                Tone::Error,
+                                "Failed to publish comment",
+                                Some(err),
+                                tx,
+                            );
+                        }
+                    }
+                }
+                BackgroundMsg::InlineCommentPublished {
+                    key,
+                    file_path,
+                    line,
+                    body,
+                    result,
+                } => {
+                    self.inline_submitting = false;
+                    match result {
+                        Ok(comment_url) => {
+                            if let Some(details) = &mut self.active_pr {
+                                if details.pr_key() == key {
+                                    details.review_threads.push(GitHubPullRequestReviewThread {
+                                        id: format!("local-thread-{}", details.review_threads.len() + 1),
+                                        path: Some(file_path),
+                                        line: Some(line),
+                                        is_resolved: false,
+                                        is_outdated: false,
+                                        comments: vec![GitHubThreadComment {
+                                            author: self
+                                                .auth
+                                                .username
+                                                .clone()
+                                                .unwrap_or_else(|| "you".into()),
+                                            body,
+                                            created_at: Some(now_iso_timestamp()),
+                                            url: comment_url,
+                                        }],
+                                    });
+                                }
+                            }
+                            self.inline_composer = None;
+                            self.inline_comment_edit = TextEdit::new("");
+                            self.diff.set_selection(None);
+                            self.rebuild_diff_annotations();
+                            self.push_toast(
+                                Tone::Success,
+                                "Inline comment posted",
+                                None,
+                                tx,
+                            );
+                        }
+                        Err(err) => {
+                            self.log_error("Post inline comment", &err);
+                            self.push_toast(
+                                Tone::Error,
+                                "Failed to post inline comment",
+                                Some(err),
+                                tx,
+                            );
+                        }
+                    }
+                }
+                BackgroundMsg::ReviewSubmitted { key, event, result } => {
+                    self.submitting_review = false;
+                    match result {
+                        Ok(newly_published) => {
+                            if let Some(review) = &mut self.active_review {
+                                for (f_id, pub_info) in newly_published {
+                                    if let Some(f) =
+                                        review.findings.iter_mut().find(|f| f.id == f_id)
+                                    {
+                                        f.publication = Some(pub_info);
+                                    }
+                                }
+                                if let Some(details) = &self.active_pr {
+                                    if details.pr_key() == key && !details.head_sha.is_empty() {
+                                        let store = ReviewStore::default();
+                                        let _ = store.save_generated_review(
+                                            &details.repo,
+                                            details.pull_request_number,
+                                            &details.head_sha,
+                                            review,
+                                        );
+                                    }
+                                }
+                            }
+                            self.rebuild_diff_annotations();
+                            self.push_toast(
+                                Tone::Success,
+                                format!("Submitted `{}` review", event.label()),
+                                Some(format!("Published to {key} on GitHub.")),
+                                tx,
+                            );
+                        }
+                        Err(err) => {
+                            self.log_error("Submit review", &err);
+                            self.push_toast(
+                                Tone::Error,
+                                "Failed to submit review",
+                                Some(err),
+                                tx,
+                            );
+                        }
+                    }
+                }
+                BackgroundMsg::ReviewExported(res) => {
+                    match res {
+                        Ok(path) => {
+                            self.push_toast(
+                                Tone::Success,
+                                "Review exported to Markdown",
+                                Some(path.display().to_string()),
+                                tx,
+                            );
+                        }
+                        Err(err) => {
+                            self.log_error("Export review", &err);
+                            self.push_toast(Tone::Error, "Export failed", Some(err), tx);
+                        }
+                    }
+                }
+                BackgroundMsg::CacheCleared(res) => {
+                    match res {
+                        Ok(stats) => {
+                            self.cache_stats = stats;
+                            self.push_toast(
+                                Tone::Success,
+                                "Local cache cleared",
+                                Some("Removed cached PR diffs and stored reviews.".into()),
+                                tx,
+                            );
+                        }
+                        Err(err) => {
+                            self.log_error("Clear cache", &err);
+                            self.push_toast(Tone::Error, "Failed to clear cache", Some(err), tx);
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn apply_loaded_pr(
+        &mut self,
+        details: GitHubPullRequestDetails,
+        saved_review: Option<GeneratedReview>,
+    ) {
+        let parsed_files = diff::parse(&details.diff);
+        let current_mode = self.diff.mode();
+        let current_wrap = self.diff.wrap();
+
+        let mut new_diff = DiffState::new(parsed_files);
+        new_diff.set_mode(current_mode);
+        new_diff.set_wrap(current_wrap);
+        self.diff = new_diff;
+        self.active_pr = Some(details);
+        self.set_active_review(saved_review);
+    }
+
+    pub fn set_active_review(&mut self, review: Option<GeneratedReview>) {
+        if let Some(r) = &review {
+            self.review_body_edit = TextEdit::new(r.publishable_body.clone());
+        } else {
+            self.review_body_edit = TextEdit::new("");
+        }
+        self.active_review = review;
+        self.rebuild_file_tree();
+        self.rebuild_diff_annotations();
+    }
+
+    pub fn rebuild_file_tree(&mut self) {
+        let files = self.diff.files();
+        let entries: Vec<(String, FileMeta)> = files
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| {
+                let path = f.path().to_string();
+                let (additions, deletions) = (f.additions() as u32, f.deletions() as u32);
+                let findings_count = self
+                    .active_review
+                    .as_ref()
+                    .map(|r| {
+                        r.findings
+                            .iter()
+                            .filter(|finding| paths_match(&finding.file_path, &path))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                (
+                    path.clone(),
+                    FileMeta {
+                        path,
+                        file_idx: idx,
+                        additions,
+                        deletions,
+                        findings_count,
+                    },
+                )
+            })
+            .collect();
+
+        self.file_tree =
+            FileTree::new().build(entries.iter().map(|(p, m)| (p.as_str(), m.clone())));
+        self.file_tree.expand_all();
+    }
+
+    pub fn rebuild_diff_annotations(&mut self) {
+        let mut annotations = Vec::new();
+        let files = self.diff.files();
+
+        // 1. Existing GitHub review threads
+        if let Some(details) = &self.active_pr {
+            for (t_idx, thread) in details.review_threads.iter().enumerate() {
+                if thread.comments.is_empty() {
+                    continue;
+                }
+                let Some(path) = thread.path.as_deref() else {
+                    continue;
+                };
+                let Some(file_idx) = find_file_index(files, path) else {
+                    continue;
+                };
+                let target_line = thread.line.unwrap_or(1);
+                if let Some(line_ref) = resolve_diff_line(&files[file_idx], target_line) {
+                    annotations.push(Annotation::new(
+                        file_idx,
+                        line_ref,
+                        format!("thread:{t_idx}"),
+                    ));
+                }
+            }
+        }
+
+        // 2. AI Review findings
+        if let Some(review) = &self.active_review {
+            for finding in &review.findings {
+                if finding.file_path.trim().is_empty() {
+                    continue;
+                }
+                let Some(file_idx) = find_file_index(files, &finding.file_path) else {
+                    continue;
+                };
+                let target_line = finding.target_line().unwrap_or(1);
+                if let Some(line_ref) = resolve_diff_line(&files[file_idx], target_line) {
+                    annotations.push(Annotation::new(
+                        file_idx,
+                        line_ref,
+                        format!("finding:{}", finding.id),
+                    ));
+                }
+            }
+        }
+
+        // 3. Active inline comment composer
+        if let Some(InlineComposerTarget::NewComment { file_idx, range }) = &self.inline_composer {
+            if *file_idx < files.len() {
+                annotations.push(Annotation::new(*file_idx, range.end, "composer"));
+            }
+        }
+
+        self.diff.set_annotations(annotations);
+    }
+
+    pub fn filtered_prs(&self) -> Vec<&GitHubPullRequestSummary> {
+        let source = self
+            .search_results
+            .as_deref()
+            .unwrap_or(&self.inbox_prs);
+        source
+            .iter()
+            .filter(|pr| match self.inbox_filter {
+                InboxFilter::All => true,
+                InboxFilter::Direct => pr.review_request_type == ReviewRequestType::Direct,
+                InboxFilter::Team => pr.review_request_type == ReviewRequestType::Team,
+            })
+            .collect()
+    }
+
+    pub fn persist_settings(&mut self, tx: &mut Tx) {
+        let exp = self.settings_export_dir_edit.text.trim().to_string();
+        self.settings.review_export_directory = if exp.is_empty() { None } else { Some(exp) };
+
+        let mod_text = self.settings_model_edit.text.trim().to_string();
+        self.settings.model = if mod_text.is_empty() {
+            None
+        } else {
+            Some(mod_text)
+        };
+
+        match save_app_settings(&self.settings) {
+            Ok(saved) => {
+                self.settings = saved;
+                self.push_toast(Tone::Success, "Settings saved", None, tx);
+            }
+            Err(err) => {
+                self.log_error("Save settings", &err);
+                self.push_toast(Tone::Error, "Failed to save settings", Some(err), tx);
+            }
+        }
+    }
+
+    pub fn select_code_agent(&mut self, agent: CodeAgent) {
+        if self.settings.code_agent == agent {
+            return;
+        }
+        self.settings.code_agent = agent;
+        self.settings.model = None;
+        self.settings_model_edit = TextEdit::new("");
+        let _ = save_app_settings(&self.settings);
+
+        if !self.is_headless_scene {
+            self.models_loading = true;
+            self.spawn_bg(move |tx, waker| {
+                let result = list_available_models(agent);
+                let _ = tx.send(BackgroundMsg::ModelsLoaded { agent, result });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        }
+    }
+
+    pub fn trigger_github_login(&mut self) {
+        self.auth_loading = true;
+        self.spawn_bg(|tx, waker| {
+            let auth = start_github_login().unwrap_or_else(|err| GitHubAuthState {
+                cli_installed: true,
+                authenticated: false,
+                username: None,
+                error: Some(err),
+            });
+            let _ = tx.send(BackgroundMsg::AuthChecked(auth));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn trigger_clear_cache(&mut self) {
+        self.modal = ActiveModal::None;
+        self.spawn_bg(|tx, waker| {
+            let res = clear_all_caches();
+            let _ = tx.send(BackgroundMsg::CacheCleared(res));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn jump_to_finding_in_diff(&mut self, finding_id: &str, tx: &mut Tx) {
+        let Some(review) = &self.active_review else {
+            return;
+        };
+        let Some(finding) = review.findings.iter().find(|f| f.id == finding_id) else {
+            return;
+        };
+        let files = self.diff.files();
+        let Some(file_idx) = find_file_index(files, &finding.file_path) else {
+            return;
+        };
+        let target_line = finding.target_line().unwrap_or(1);
+        let line_ref =
+            resolve_diff_line(&files[file_idx], target_line).unwrap_or(LineRef::new(Side::New, 1));
+
+        self.active_tab = WorkspaceTab::Changes;
+        self.diff.scroll_to_line(file_idx, line_ref, tx);
+    }
+
+    // -----------------------------------------------------------------------
+    // Demo Scenes for Headless Snapshots & Immediate Preview
+    // -----------------------------------------------------------------------
+    pub fn load_demo_scene(&mut self, scene: &str) {
+        self.is_headless_scene = true;
+        self.auth_loading = false;
+        self.inbox_loading = false;
+        self.auth = GitHubAuthState {
+            cli_installed: true,
+            authenticated: true,
+            username: Some("tiago".into()),
+            error: None,
+        };
+        self.agents = vec![
+            AgentAvailability {
+                id: CodeAgent::Pi,
+                installed: true,
+                ready: true,
+                reason: None,
+            },
+            AgentAvailability {
+                id: CodeAgent::Claude,
+                installed: true,
+                ready: true,
+                reason: None,
+            },
+            AgentAvailability {
+                id: CodeAgent::Opencode,
+                installed: true,
+                ready: true,
+                reason: None,
+            },
+            AgentAvailability {
+                id: CodeAgent::Codex,
+                installed: true,
+                ready: false,
+                reason: Some("Set OPENAI_API_KEY or run `codex login`.".into()),
+            },
+        ];
+        self.models = vec![
+            ModelOption {
+                id: "anthropic/claude-sonnet-4-5".into(),
+                label: "claude-sonnet-4-5 (anthropic)".into(),
+                provider: Some("anthropic".into()),
+            },
+            ModelOption {
+                id: "anthropic/claude-opus-4-5".into(),
+                label: "claude-opus-4-5 (anthropic)".into(),
+                provider: Some("anthropic".into()),
+            },
+        ];
+        self.cache_stats = CacheStats {
+            pull_request_details: 18,
+            pull_request_diffs: 14,
+            generated_reviews: 9,
+        };
+
+        self.inbox_prs = vec![
+            GitHubPullRequestSummary {
+                id: "PR_1".into(),
+                number: 142,
+                title: "feat(diff): virtualized side-by-side split diff & inline review anchors".into(),
+                repo: "anomalyco/rune".into(),
+                author: " rekram1-node".trim().into(),
+                url: "https://github.com/anomalyco/rune/pull/142".into(),
+                updated_at: "12m ago".into(),
+                is_draft: false,
+                review_request_type: ReviewRequestType::Direct,
+            },
+            GitHubPullRequestSummary {
+                id: "PR_2".into(),
+                number: 139,
+                title: "fix(shell): clamp split pane resize handle inside window bounds".into(),
+                repo: "anomalyco/rune".into(),
+                author: "thdxr".into(),
+                url: "https://github.com/anomalyco/rune/pull/139".into(),
+                updated_at: "1h ago".into(),
+                is_draft: false,
+                review_request_type: ReviewRequestType::Direct,
+            },
+            GitHubPullRequestSummary {
+                id: "PR_3".into(),
+                number: 88,
+                title: "refactor(agent): stream NDJSON review checkpoints from Claude & OpenCode".into(),
+                repo: " anomalyco/opencode".trim().into(),
+                author: "adamdotdev".into(),
+                url: "https://github.com/anomalyco/opencode/pull/88".into(),
+                updated_at: "3h ago".into(),
+                is_draft: true,
+                review_request_type: ReviewRequestType::Team,
+            },
+            GitHubPullRequestSummary {
+                id: "PR_4".into(),
+                number: 51,
+                title: "perf(gpu): batch glyph atlas uploads per frame".into(),
+                repo: "anomalyco/rune".into(),
+                author: "fwang".into(),
+                url: "https://github.com/anomalyco/rune/pull/51".into(),
+                updated_at: "yesterday".into(),
+                is_draft: false,
+                review_request_type: ReviewRequestType::Team,
+            },
+        ];
+
+        self.selected_pr_key = Some("anomalyco/rune#142".into());
+
+        let demo_diff = r#"diff --git a/crates/rune-kit/src/diff/state.rs b/crates/rune-kit/src/diff/state.rs
+index 4a19b2c..9f81d0e 100644
+--- a/crates/rune-kit/src/diff/state.rs
++++ b/crates/rune-kit/src/diff/state.rs
+@@ -382,11 +382,19 @@ impl DiffState {
+     pub fn annotations(&self) -> &[Annotation] {
+         &self.annotations
+     }
+ 
+     /// Show these annotations under their lines, in order where several share a line.
+     pub fn set_annotations(&mut self, annotations: Vec<Annotation>) {
+-        self.annotations = annotations;
+-        self.index_annotations();
++        let changed = self.annotations != annotations;
++        self.annotations = annotations;
++        if changed {
++            self.index_annotations();
++            self.rebuild();
++        }
+         self.rev += 1;
+     }
+ 
++    pub fn clear_annotations_for_file(&mut self, file: usize) {
++        let next: Vec<_> = self.annotations.drain(..).filter(|a| a.file != file).collect();
++        self.set_annotations(next);
++    }
+diff --git a/crates/rune-kit/src/diff/view.rs b/crates/rune-kit/src/diff/view.rs
+index 71c280a..e3b4912 100644
+--- a/crates/rune-kit/src/diff/view.rs
++++ b/crates/rune-kit/src/diff/view.rs
+@@ -114,8 +114,14 @@ impl<'a, S: 'static> DiffView<'a, S> {
+     pub fn build(self, s: &S, k: &Kit) -> El<S> {
+         let state = (self.get)(s);
+-        let mode = state.mode();
++        let mode = state.mode();
++        let total_files = state.files().len();
++        if total_files == 0 {
++            return rune::flex().grow(1.0).into();
++        }
+         self.render_virtual_rows(s, k, mode)
+     }
+ }
+diff --git a/src/policy.rs b/src/policy.rs
+new file mode 100644
+index 0000000..c12a881
+--- /dev/null
++++ b/src/policy.rs
+@@ -0,0 +1,18 @@
++use crate::model::{ReviewFinding, ReviewSeverity};
++
++pub const MIN_INLINE_CONFIDENCE: f64 = 0.72;
++
++pub fn is_publishable_finding(finding: &ReviewFinding) -> bool {
++    if finding.file_path.trim().is_empty() {
++        return false;
++    }
++    let Some(start) = finding.line_start else {
++        return false;
++    };
++    if start == 0 {
++        return false;
++    }
++    matches!(
++        finding.severity,
++        ReviewSeverity::Critical | ReviewSeverity::High | ReviewSeverity::Medium
++    ) && finding.confidence >= MIN_INLINE_CONFIDENCE
++}
+"#;
+
+        let details = GitHubPullRequestDetails {
+            repo: "anomalyco/rune".into(),
+            pull_request_number: 142,
+            title: "feat(diff): virtualized side-by-side split diff & inline review anchors".into(),
+            author: "rekram1-node".into(),
+            url: "https://github.com/anomalyco/rune/pull/142".into(),
+            body: r#"## Summary
+
+Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline review annotations directly beneath diff rows.
+
+### Key Changes
+- Rebuilds virtual row offsets when `DiffState::set_annotations` mutates line attachments.
+- Adds `clear_annotations_for_file` helper to scope cleanup per file.
+- Introduces `policy::is_publishable_finding` to gate automated GitHub inline comments by severity (`critical`, `high`, `medium`) and confidence (`>= 0.72`).
+
+### Verification
+- Tested headless snapshots in both `Unified` and `Split` modes.
+- Verified keyboard navigation (`j` / `k` between hunks, `]` / `[` between files)."#
+                .into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_sha: "9f81d0e44c21a8b".into(),
+            head_ref_name: "feat/split-diff-anchors".into(),
+            base_ref_name: "main".into(),
+            changed_files_count: 3,
+            additions: 36,
+            deletions: 3,
+            review_decision: Some("REVIEW_REQUIRED".into()),
+            reviews: vec![GitHubPullRequestReview {
+                author: "thdxr".into(),
+                state: "COMMENTED".into(),
+                submitted_at: Some("2026-03-01T14:20:00Z".into()),
+            }],
+            review_requests: vec![
+                GitHubPullRequestReviewRequest {
+                    login: "tiago".into(),
+                    kind: "user".into(),
+                },
+                GitHubPullRequestReviewRequest {
+                    login: "ui-core".into(),
+                    kind: "team".into(),
+                },
+            ],
+            review_threads: vec![GitHubPullRequestReviewThread {
+                id: "PRRT_1".into(),
+                path: Some("crates/rune-kit/src/diff/view.rs".into()),
+                line: Some(118),
+                is_resolved: false,
+                is_outdated: false,
+                comments: vec![GitHubThreadComment {
+                    author: "thdxr".into(),
+                    body: "Should we still render the empty-state placeholder through the kit theme when `total_files == 0`?".into(),
+                    created_at: Some("10m ago".into()),
+                    url: Some("https://github.com/anomalyco/rune/pull/142#discussion_r1".into()),
+                }],
+            }],
+            files: vec![
+                ChangedFile {
+                    path: "crates/rune-kit/src/diff/state.rs".into(),
+                    additions: 12,
+                    deletions: 2,
+                },
+                ChangedFile {
+                    path: "crates/rune-kit/src/diff/view.rs".into(),
+                    additions: 6,
+                    deletions: 1,
+                },
+                ChangedFile {
+                    path: "src/policy.rs".into(),
+                    additions: 18,
+                    deletions: 0,
+                },
+            ],
+            diff: demo_diff.into(),
+        };
+
+        let review = GeneratedReview {
+            summary: "The virtualized annotation indexing and policy gating are well-structured, but `clear_annotations_for_file` in `crates/rune-kit/src/diff/state.rs` drains `self.annotations` in-place before passing `next` to `set_annotations`, which causes `let changed = self.annotations != annotations` to compare against an already-emptied vector when `next` is also empty.".into(),
+            publishable_body: "Found one bug in `DiffState::clear_annotations_for_file` where `drain(..)` empties `self.annotations` prior to the equality check in `set_annotations`. Otherwise the split diff virtualization and policy checks look solid.".into(),
+            verdict_recommendation: VerdictRecommendation::RequestChanges,
+            severity: ReviewSeverity::High,
+            findings: vec![
+                ReviewFinding {
+                    id: "f-drain-bug".into(),
+                    severity: ReviewSeverity::High,
+                    title: "`drain(..)` before `set_annotations` skips rebuild when clearing the last annotation".into(),
+                    file_path: "crates/rune-kit/src/diff/state.rs".into(),
+                    line_start: Some(397),
+                    line_end: Some(400),
+                    code_snippet: Some("let next: Vec<_> = self.annotations.drain(..).filter(|a| a.file != file).collect();\nself.set_annotations(next);".into()),
+                    body: "Because `self.annotations.drain(..)` empties `self.annotations` before calling `self.set_annotations(next)`, if all existing annotations belonged to `file`, both `self.annotations` and `next` are empty (`vec![] == vec![]`), so `changed` evaluates to `false` and `index_annotations()` / `rebuild()` are skipped!".into(),
+                    suggested_comment_body: Some("Avoid draining `self.annotations` before calling `set_annotations`; otherwise removing the last annotation in `self.annotations` makes `self.annotations == next` (`[] == []`) and skips `index_annotations()` and `rebuild()`.".into()),
+                    fix_suggestion: Some("    pub fn clear_annotations_for_file(&mut self, file: usize) {\n        let next: Vec<_> = self.annotations.iter().filter(|a| a.file != file).cloned().collect();\n        self.set_annotations(next);\n    }".into()),
+                    confidence: 0.96,
+                    publication: None,
+                },
+                ReviewFinding {
+                    id: "f-line-end-check".into(),
+                    severity: ReviewSeverity::Medium,
+                    title: "Validate `line_end >= line_start` when multiline range is provided".into(),
+                    file_path: "src/policy.rs".into(),
+                    line_start: Some(9),
+                    line_end: Some(14),
+                    code_snippet: None,
+                    body: "If an agent emits `lineEnd < lineStart`, GitHub's review comment API rejects the request with `422 Unprocessable Entity`.".into(),
+                    suggested_comment_body: Some("Guard against inverted line ranges (`line_end < line_start`) before marking a finding publishable.".into()),
+                    fix_suggestion: Some("    if let Some(end) = finding.line_end {\n        if end < start {\n            return false;\n        }\n    }".into()),
+                    confidence: 0.88,
+                    publication: None,
+                },
+                ReviewFinding {
+                    id: "f-empty-view-note".into(),
+                    severity: ReviewSeverity::Low,
+                    title: "Empty diff fallback returns bare flex container".into(),
+                    file_path: "crates/rune-kit/src/diff/view.rs".into(),
+                    line_start: Some(119),
+                    line_end: Some(121),
+                    code_snippet: None,
+                    body: "Returning an empty flex container is safe, though callers may want a themed empty-state message.".into(),
+                    suggested_comment_body: None,
+                    fix_suggestion: None,
+                    confidence: 0.65,
+                    publication: None,
+                },
+            ],
+            inline_comments: Vec::new(),
+            raw_output: String::new(),
+            model_label: "Pi (claude-sonnet-4-5)".into(),
+            generated_at: "2026-03-01T14:25:00Z".into(),
+            reviewed_head_sha: "9f81d0e44c21a8b".into(),
+            diff_was_truncated: false,
+        };
+
+        self.review_transcript = vec![
+            TranscriptEntry {
+                kind: TranscriptKind::Prompt,
+                text: "Prepared review prompt for anomalyco/rune#142 (3 files, +36 / -3) using Pi.".into(),
+            },
+            TranscriptEntry {
+                kind: TranscriptKind::Thought,
+                text: "Inspecting `DiffState::set_annotations` and `clear_annotations_for_file` state transitions.".into(),
+            },
+            TranscriptEntry {
+                kind: TranscriptKind::Check {
+                    target: Some("crates/rune-kit/src/diff/state.rs".into()),
+                },
+                text: "Checked mutation invariant on `self.annotations` and `by_line` index.".into(),
+            },
+            TranscriptEntry {
+                kind: TranscriptKind::Finding {
+                    severity: Some(ReviewSeverity::High),
+                },
+                text: "`drain(..)` before `set_annotations` skips rebuild when clearing the last annotation (crates/rune-kit/src/diff/state.rs)".into(),
+            },
+            TranscriptEntry {
+                kind: TranscriptKind::Check {
+                    target: Some("src/policy.rs".into()),
+                },
+                text: "Verified confidence threshold and line range invariants.".into(),
+            },
+            TranscriptEntry {
+                kind: TranscriptKind::Summary,
+                text: "Found 1 high-severity bug and 1 medium validation improvement.".into(),
+            },
+        ];
+
+        self.apply_loaded_pr(details, Some(review));
+
+        self.screen = Screen::Workspace;
+        self.active_tab = WorkspaceTab::Changes;
+        self.inspector_tab = InspectorTab::Files;
+        self.activity_drawer_open = false;
+        self.review_generating_key = None;
+        self.inline_composer = None;
+
+        match scene {
+            "overview" => {
+                self.active_tab = WorkspaceTab::Overview;
+                self.inspector_tab = InspectorTab::Reviewers;
+            }
+            "changes" | "default" => {
+                self.active_tab = WorkspaceTab::Changes;
+                self.diff.set_mode(DiffMode::Unified);
+                self.inspector_tab = InspectorTab::Files;
+            }
+            "changes-split" => {
+                self.active_tab = WorkspaceTab::Changes;
+                self.diff.set_mode(DiffMode::Split);
+                self.inspector_tab = InspectorTab::Findings;
+            }
+            "composer" => {
+                self.active_tab = WorkspaceTab::Changes;
+                self.diff.set_mode(DiffMode::Unified);
+                let range = LineRange::line(0, LineRef::new(Side::New, 390));
+                self.diff.set_selection(Some(range));
+                self.inline_composer = Some(InlineComposerTarget::NewComment {
+                    file_idx: 0,
+                    range,
+                });
+                self.inline_comment_edit = TextEdit::new(
+                    "Good catch — let's also add a unit test covering clearing the last annotation.",
+                );
+                self.rebuild_diff_annotations();
+            }
+            "review" => {
+                self.active_tab = WorkspaceTab::Review;
+                self.inspector_tab = InspectorTab::Findings;
+            }
+            "generating" => {
+                self.active_tab = WorkspaceTab::Changes;
+                self.review_generating_key = Some("anomalyco/rune#142".into());
+                self.review_stream_bytes = 4_820;
+                self.activity_drawer_open = true;
+            }
+            "settings" => {
+                self.screen = Screen::Settings;
+            }
+            "onboarding" => {
+                self.screen = Screen::Onboarding;
+                self.onboarding_step = 0;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn paths_match(a: &str, b: &str) -> bool {
+    let ca = a.trim().trim_start_matches("./").trim_start_matches('/');
+    let cb = b.trim().trim_start_matches("./").trim_start_matches('/');
+    ca == cb || ca.ends_with(&format!("/{cb}")) || cb.ends_with(&format!("/{ca}"))
+}
+
+pub fn find_file_index(files: &[FileDiff], path: &str) -> Option<usize> {
+    files.iter().position(|f| {
+        paths_match(f.path(), path)
+            || f.old_path.as_deref().is_some_and(|old| paths_match(old, path))
+    })
+}
+
+pub fn resolve_diff_line(file_diff: &FileDiff, target_line: u32) -> Option<LineRef> {
+    let mut closest_new: Option<(u32, u32)> = None;
+    let mut first_available: Option<LineRef> = None;
+
+    for hunk in &file_diff.hunks {
+        for line in &hunk.lines {
+            if let Some(n) = line.new {
+                if first_available.is_none() {
+                    first_available = Some(LineRef::new(Side::New, n));
+                }
+                if n == target_line {
+                    return Some(LineRef::new(Side::New, n));
+                }
+                let dist = n.abs_diff(target_line);
+                if closest_new.is_none_or(|(best_dist, _)| dist < best_dist) {
+                    closest_new = Some((dist, n));
+                }
+            } else if let Some(o) = line.old {
+                if first_available.is_none() {
+                    first_available = Some(LineRef::new(Side::Old, o));
+                }
+                if o == target_line {
+                    return Some(LineRef::new(Side::Old, o));
+                }
+            }
+        }
+    }
+
+    if let Some((_, best_n)) = closest_new {
+        return Some(LineRef::new(Side::New, best_n));
+    }
+    first_available
+}

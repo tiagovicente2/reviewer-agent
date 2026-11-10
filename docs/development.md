@@ -2,60 +2,44 @@
 
 ## Prerequisites
 
-- [pnpm](https://pnpm.io/)
+- Rust (stable toolchain with `cargo`)
 - GitHub CLI (`gh`)
-- A supported review agent if you want to test generation locally: Pi, Claude, opencode, or Codex.
-
-## Install dependencies
-
-```bash
-pnpm install
-```
+- At least one supported coding agent for live review generation: `pi`, `claude`, `opencode`, or `codex`.
 
 ## Run locally
 
-Electron development mode:
-
 ```bash
-pnpm run dev
+cargo run
 ```
 
-Vite HMR + Electron:
+For an optimized release build:
 
 ```bash
-pnpm run dev:hmr
+cargo build --release
 ```
 
-## Checks
+## Checks & Tests
 
 ```bash
-pnpm run typecheck
-pnpm run lint
-pnpm run check
+cargo check --tests
+cargo test
 ```
 
-## Build
+## Headless Inspection & Visual Snapshots
 
-Renderer build:
+Because Reviewer Agent is built on Rune, every screen and scene can be rendered headlessly on a virtual clock without opening a desktop window:
 
 ```bash
-pnpm run build
+# Dump the laid-out element tree as JSON
+cargo run -- --scene changes --tree --size 1340x840
+
+# Render PNG snapshots of each workspace scene
+cargo run -- --scene overview --snap /tmp/overview.png --size 1340x840 --theme dark
+cargo run -- --scene changes --snap /tmp/changes-unified.png --size 1340x840 --theme dark
+cargo run -- --scene changes-split --snap /tmp/changes-split.png --size 1340x840 --theme dark
+cargo run -- --scene composer --snap /tmp/composer.png --size 1340x840 --theme dark
+cargo run -- --scene review --snap /tmp/review.png --size 1340x840 --theme dark
+cargo run -- --scene generating --snap /tmp/generating.png --size 1340x840 --theme dark
+cargo run -- --scene settings --snap /tmp/settings.png --size 1340x840 --theme dark
+cargo run -- --scene onboarding --snap /tmp/onboarding.png --size 1340x840 --theme dark
 ```
-
-Desktop app build:
-
-```bash
-pnpm run build:app
-```
-
-The packaged app is written under `artifacts/`.
-
-## Scripts
-
-- `pnpm run panda:build` — generate Panda CSS system and styles.
-- `pnpm run typecheck` — generate Panda output and run TypeScript checks.
-- `pnpm run build` — generate Panda output and build the React renderer plus Electron entrypoints.
-- `pnpm run build:app` — generate Panda output and package the Electron app.
-- `pnpm run lint` — lint with Biome.
-- `pnpm run format` — format with Biome.
-- `pnpm run check` — run Biome lint and format checks.
