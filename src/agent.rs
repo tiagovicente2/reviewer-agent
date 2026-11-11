@@ -118,6 +118,15 @@ pub fn check_agent(agent: CodeAgent) -> AgentAvailability {
     }
 }
 
+pub fn default_model_for_agent(agent: CodeAgent) -> &'static str {
+    match agent {
+        CodeAgent::Claude => "sonnet",
+        CodeAgent::Codex => "gpt-5.3-codex",
+        CodeAgent::Opencode => "opencode/default",
+        CodeAgent::Pi => "pi-agent",
+    }
+}
+
 pub fn list_available_models(agent: CodeAgent) -> ModelListResult {
     match agent {
         CodeAgent::Claude => ModelListResult {
@@ -146,47 +155,65 @@ pub fn list_available_models(agent: CodeAgent) -> ModelListResult {
             warning: None,
         },
         CodeAgent::Pi => {
-            let Ok(res) = run_command(
+            let mut models = Vec::new();
+            let pi_settings = home_dir().join(".pi/agent/settings.json");
+            if let Ok(raw) = fs::read_to_string(pi_settings) {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if let (Some(prov), Some(model)) = (
+                        val.get("defaultProvider").and_then(|v| v.as_str()),
+                        val.get("defaultModel").and_then(|v| v.as_str()),
+                    ) {
+                        let full = format!("{prov}/{model}");
+                        models.push(ModelOption {
+                            id: full.clone(),
+                            label: format!("{full} (default)"),
+                            provider: Some(prov.to_string()),
+                        });
+                    }
+                }
+            }
+            if !models.iter().any(|m| m.id == "pi-agent") {
+                models.push(ModelOption {
+                    id: "pi-agent".into(),
+                    label: "pi-agent (default)".into(),
+                    provider: Some("pi".into()),
+                });
+            }
+
+            if let Ok(res) = run_command(
                 "pi",
                 &["--list-models"],
                 None,
                 &[("PI_SKIP_VERSION_CHECK", "1")],
-                Duration::from_secs(10),
-            ) else {
-                return ModelListResult {
-                    models: Vec::new(),
-                    warning: Some("Could not run `pi --list-models`.".into()),
-                };
-            };
-            if !res.is_success() {
-                return ModelListResult {
-                    models: Vec::new(),
-                    warning: Some("`pi --list-models` exited with an error.".into()),
-                };
-            }
-            let mut models = Vec::new();
-            for line in res.stdout.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty()
-                    || trimmed.starts_with("provider")
-                    || trimmed.starts_with("---")
-                {
-                    continue;
-                }
-                let cols: Vec<&str> = trimmed.split_whitespace().collect();
-                if cols.len() >= 2 {
-                    let provider = cols[0];
-                    let model_id = cols[1];
-                    let full_id = if model_id.contains('/') {
-                        model_id.to_string()
-                    } else {
-                        format!("{provider}/{model_id}")
-                    };
-                    models.push(ModelOption {
-                        label: format!("{model_id} ({provider})"),
-                        id: full_id,
-                        provider: Some(provider.to_string()),
-                    });
+                Duration::from_secs(5),
+            ) {
+                if res.is_success() {
+                    for line in res.stdout.lines() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty()
+                            || trimmed.starts_with("provider")
+                            || trimmed.starts_with("---")
+                        {
+                            continue;
+                        }
+                        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+                        if cols.len() >= 2 {
+                            let provider = cols[0];
+                            let model_id = cols[1];
+                            let full_id = if model_id.contains('/') {
+                                model_id.to_string()
+                            } else {
+                                format!("{provider}/{model_id}")
+                            };
+                            if !models.iter().any(|m| m.id == full_id) {
+                                models.push(ModelOption {
+                                    label: format!("{model_id} ({provider})"),
+                                    id: full_id,
+                                    provider: Some(provider.to_string()),
+                                });
+                            }
+                        }
+                    }
                 }
             }
             ModelListResult {
@@ -195,25 +222,27 @@ pub fn list_available_models(agent: CodeAgent) -> ModelListResult {
             }
         }
         CodeAgent::Opencode => {
-            let Ok(res) = run_command("opencode", &["models"], None, &[], Duration::from_secs(10))
-            else {
-                return ModelListResult {
-                    models: Vec::new(),
-                    warning: Some("Could not run `opencode models`.".into()),
-                };
-            };
-            let mut models = Vec::new();
-            for line in res.stdout.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || !trimmed.contains('/') {
-                    continue;
+            let mut models = vec![
+                ModelOption {
+                    id: "opencode/default".into(),
+                    label: "Default (opencode/default)".into(),
+                    provider: Some("opencode".into()),
+                },
+            ];
+            if let Ok(res) = run_command("opencode", &["models"], None, &[], Duration::from_secs(4)) {
+                if res.is_success() {
+                    for line in res.stdout.lines() {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() && trimmed.contains('/') && !models.iter().any(|m| m.id == trimmed) {
+                            let provider = trimmed.split('/').next().map(str::to_string);
+                            models.push(ModelOption {
+                                id: trimmed.to_string(),
+                                label: trimmed.to_string(),
+                                provider,
+                            });
+                        }
+                    }
                 }
-                let provider = trimmed.split('/').next().map(str::to_string);
-                models.push(ModelOption {
-                    id: trimmed.to_string(),
-                    label: trimmed.to_string(),
-                    provider,
-                });
             }
             ModelListResult {
                 models,
@@ -228,9 +257,17 @@ pub fn list_available_models(agent: CodeAgent) -> ModelListResult {
                     if let Some(arr) = val.get("models").and_then(|m| m.as_array()) {
                         for item in arr {
                             if let Some(slug) = item.get("slug").and_then(|s| s.as_str()) {
+                                let label = item
+                                    .get("display_name")
+                                    .and_then(|d| d.as_str())
+                                    .unwrap_or(slug);
                                 models.push(ModelOption {
                                     id: slug.to_string(),
-                                    label: slug.to_string(),
+                                    label: if label != slug {
+                                        format!("{label} ({slug})")
+                                    } else {
+                                        slug.to_string()
+                                    },
                                     provider: Some("openai".into()),
                                 });
                             }
@@ -238,17 +275,17 @@ pub fn list_available_models(agent: CodeAgent) -> ModelListResult {
                     }
                 }
             }
-            for fallback in [
-                "gpt-5.3-codex",
-                "gpt-5.2-codex",
-                "gpt-5-codex",
-                "o3",
-                "o4-mini",
+            for (id, label) in [
+                ("gpt-reserve", "GPT-Reserve (gpt-reserve)"),
+                ("gpt-5.3-codex", "GPT-5.3 Codex (gpt-5.3-codex)"),
+                ("gpt-5.2-codex", "GPT-5.2 Codex (gpt-5.2-codex)"),
+                ("o3", "o3 (o3)"),
+                ("o4-mini", "o4-mini (o4-mini)"),
             ] {
-                if !models.iter().any(|m| m.id == fallback) {
+                if !models.iter().any(|m| m.id == id) {
                     models.push(ModelOption {
-                        id: fallback.to_string(),
-                        label: fallback.to_string(),
+                        id: id.to_string(),
+                        label: label.to_string(),
                         provider: Some("openai".into()),
                     });
                 }

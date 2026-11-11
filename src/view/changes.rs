@@ -103,6 +103,24 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         );
 
     if s.diff.files().is_empty() {
+        let msg = if let Some(pr) = &s.active_pr {
+            if pr.changed_files_count > 300 {
+                format!(
+                    "GitHub cannot generate a unified diff for this pull request because it exceeds 300 changed files ({} files changed, +{} / −{}). View the full files breakdown in the Overview tab.",
+                    pr.changed_files_count, pr.additions, pr.deletions
+                )
+            } else if pr.changed_files_count > 0 {
+                format!(
+                    "Diff is not available for this pull request ({} files changed).",
+                    pr.changed_files_count
+                )
+            } else {
+                "No diff hunks available for this pull request.".to_string()
+            }
+        } else {
+            "No diff hunks available for this pull request.".to_string()
+        };
+
         return col()
             .key("diff-empty")
             .w_full()
@@ -114,11 +132,13 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                     .grow(1.0)
                     .w_full()
                     .center()
+                    .padding(32.0)
                     .gap(8.0)
                     .child(
-                        text("No diff hunks available for this pull request.")
+                        text(msg)
                             .font(k.ty.body_medium)
-                            .color(c.text_muted),
+                            .color(c.text_muted)
+                            .wrap(),
                     ),
             );
     }

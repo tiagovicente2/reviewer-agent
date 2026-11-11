@@ -584,10 +584,16 @@ pub fn get_pull_request_for_review(
         if let Some(cached_diff) = cache.get_diff(repo, pull_request_number, &details.head_sha) {
             cached_diff
         } else {
-            get_pull_request_diff(repo, pull_request_number)?
+            get_pull_request_diff(repo, pull_request_number).unwrap_or_else(|err| {
+                eprintln!("Warning: could not fetch PR diff for {repo}#{pull_request_number}: {err}");
+                String::new()
+            })
         }
     } else {
-        get_pull_request_diff(repo, pull_request_number)?
+        get_pull_request_diff(repo, pull_request_number).unwrap_or_else(|err| {
+            eprintln!("Warning: could not fetch PR diff for {repo}#{pull_request_number}: {err}");
+            String::new()
+        })
     };
 
     details.diff = diff;

@@ -150,55 +150,113 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
         agent_grid = agent_grid.child(agent_row);
     }
 
-    let model_input = TextInput::new(&s.settings_model_edit)
-        .label("Model override")
-        .placeholder("Default agent model (or type provider/model)...")
-        .clear_button()
-        .width(None)
-        .on_edit(|s: &mut AppState| &mut s.settings_model_edit)
-        .on_action(|s: &mut AppState, _| {
-            s.settings_model_edit = TextEdit::new("");
-            s.settings.model = None;
-            let _ = save_app_settings(&s.settings);
+    let active_model_id = s
+        .settings
+        .model
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            let t = s.settings_model_edit.text.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
         })
-        .build(k)
-        .key("settings-model-input");
+        .or_else(|| s.models.first().map(|m| m.id.as_str()))
+        .unwrap_or("");
 
-    let mut model_chips = row().w_full().gap(6.0).flex_wrap().center_y();
-    for m in s.models.iter().take(8) {
+    let mut model_chips = row().w_full().gap(8.0).flex_wrap().center_y();
+    for m in &s.models {
         let model_id = m.id.clone();
-        let active = s.settings_model_edit.text.trim() == model_id;
-        model_chips = model_chips.child(
-            row()
-                .key(format!("model-chip-{model_id}"))
-                .role("button")
-                .label(m.label.clone())
-                .h(22.0)
-                .px(8.0)
-                .radius(4.0)
-                .center()
-                .fill(if active { c.layer_03 } else { c.layer_02 })
-                .border(
-                    0.5,
-                    if active {
-                        c.border_focus
-                    } else {
-                        c.border_weak
-                    },
-                )
-                .hover(c.hover)
-                .on_press(move |s: &mut AppState| {
-                    s.settings_model_edit = TextEdit::new(model_id.clone());
-                    s.settings.model = Some(model_id.clone());
-                    let _ = save_app_settings(&s.settings);
-                })
-                .child(
-                    text(m.id.clone())
-                        .font(mono_small(k))
-                        .color(c.text_base),
-                ),
+        let active = active_model_id == model_id;
+        let display_label = if !m.label.is_empty() && m.label != m.id {
+            m.label.clone()
+        } else {
+            m.id.clone()
+        };
+
+        let mut chip = row()
+            .key(format!("model-chip-{model_id}"))
+            .role("button")
+            .label(&display_label)
+            .h(32.0)
+            .px(12.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .center()
+            .fill(if active { c.layer_03 } else { c.bg_base })
+            .border(
+                1.0,
+                if active {
+                    c.border_focus
+                } else {
+                    c.border_weak
+                },
+            )
+            .hover(c.hover)
+            .on_press(move |s: &mut AppState| {
+                s.select_model(&model_id);
+            });
+
+        if active {
+            chip = chip.child(icon(&icons::CHECK, 13.0).color(c.text_accent));
+        }
+
+        chip = chip.child(
+            text(display_label)
+                .font(if active { k.ty.small_medium } else { k.ty.small })
+                .color(if active { c.text_base } else { c.text_muted }),
         );
+
+        model_chips = model_chips.child(chip);
     }
+
+    let model_header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .child(
+            col()
+                .gap(2.0)
+                .child(
+                    text(format!("Model ({})", s.settings.code_agent.label()))
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    text(if active_model_id.is_empty() {
+                        "Using agent default model".to_string()
+                    } else {
+                        format!("Active: {active_model_id}")
+                    })
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+                ),
+        )
+        .child(
+            Button::new("Refresh Models")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .icon(&icons::REFRESH)
+                .on_press(|s: &mut AppState| {
+                    let active = s.settings.code_agent;
+                    s.models_loading = true;
+                    s.spawn_bg(move |tx, waker| {
+                        let agents = list_agent_availability();
+                        let models = list_available_models(active);
+                        let _ = tx.send(BackgroundMsg::AgentStatusRefreshed {
+                            agents,
+                            models,
+                        });
+                        if let Some(w) = waker {
+                            w();
+                        }
+                    });
+                })
+                .build(k)
+                .key("refresh-agent-status-btn"),
+        );
 
     let agent_card = section_card(
         k,
@@ -207,50 +265,21 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
         "Select the local CLI agent used to analyze pull requests and stream structured NDJSON findings.",
         col()
             .w_full()
-            .gap(12.0)
+            .gap(14.0)
             .child(agent_grid)
             .child(
                 col()
                     .w_full()
-                    .gap(6.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .justify_between()
-                            .child(
-                                text("Model")
-                                    .font(k.ty.ui_medium)
-                                    .color(c.text_base),
-                            )
-                            .child(
-                                Button::new("Refresh Agent Status")
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .icon(&icons::REFRESH)
-                                    .on_press(|s: &mut AppState| {
-                                        let active = s.settings.code_agent;
-                                        s.spawn_bg(move |tx, waker| {
-                                            let agents = list_agent_availability();
-                                            let models = list_available_models(active);
-                                            let _ = tx.send(BackgroundMsg::AgentStatusRefreshed {
-                                                agents,
-                                                models,
-                                            });
-                                            if let Some(w) = waker {
-                                                w();
-                                            }
-                                        });
-                                    })
-                                    .build(k)
-                                    .key("refresh-agent-status-btn"),
-                            ),
-                    )
-                    .child(model_input)
-                    .children(if !s.models.is_empty() {
-                        Some(model_chips)
+                    .gap(10.0)
+                    .child(model_header)
+                    .child(if s.models.is_empty() {
+                        col().child(
+                            text("No models detected for this agent. Default CLI parameters will be used.")
+                                .font(k.ty.small)
+                                .color(c.text_faint),
+                        )
                     } else {
-                        None
+                        col().child(model_chips)
                     }),
             ),
     );

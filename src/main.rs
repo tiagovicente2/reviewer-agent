@@ -133,7 +133,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::CodeAgent;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn switching_agent_updates_models_and_selection() {
+        let mut state = AppState::default();
+        state.select_code_agent(CodeAgent::Claude);
+        assert_eq!(state.settings.code_agent, CodeAgent::Claude);
+        assert!(state.models.iter().any(|m| m.id == "sonnet"));
+        assert_eq!(state.settings.model.as_deref(), Some("sonnet"));
+
+        state.select_code_agent(CodeAgent::Codex);
+        assert_eq!(state.settings.code_agent, CodeAgent::Codex);
+        assert!(!state.models.is_empty());
+        assert!(state.models.iter().any(|m| m.id.contains("codex") || m.id.contains("gpt")));
+        assert!(state.settings.model.is_some());
+
+        state.select_code_agent(CodeAgent::Opencode);
+        assert_eq!(state.settings.code_agent, CodeAgent::Opencode);
+        assert!(state.models.iter().any(|m| m.id == "opencode/default"));
+        assert_eq!(state.settings.model.as_deref(), Some("opencode/default"));
+    }
 
     #[test]
     fn renders_all_workspace_scenes_headlessly() {

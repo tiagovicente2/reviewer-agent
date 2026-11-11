@@ -8,7 +8,8 @@ use rune_kit::shell::PaneState;
 use rune_kit::{FileNode, FileTree, TreeModel};
 
 use crate::agent::{
-    generate_review_streaming, list_agent_availability, list_available_models,
+    default_model_for_agent, generate_review_streaming, list_agent_availability,
+    list_available_models,
 };
 use crate::github::{
     check_auth_status, get_pull_request_for_review, list_review_requests, publish_finding,
@@ -280,6 +281,7 @@ impl Default for AppState {
             Screen::Onboarding
         };
 
+        let initial_models = list_available_models(settings.code_agent);
         let settings_export_dir_edit = TextEdit::new(
             settings
                 .review_export_directory
@@ -312,8 +314,8 @@ impl Default for AppState {
             },
             auth_loading: true,
             agents: Vec::new(),
-            models: Vec::new(),
-            models_warning: None,
+            models: initial_models.models,
+            models_warning: initial_models.warning,
             models_loading: false,
 
             inbox_prs: Vec::new(),
@@ -1178,23 +1180,56 @@ impl AppState {
     }
 
     pub fn select_code_agent(&mut self, agent: CodeAgent) {
-        if self.settings.code_agent == agent {
-            return;
-        }
         self.settings.code_agent = agent;
-        self.settings.model = None;
-        self.settings_model_edit = TextEdit::new("");
+
+        // Synchronously update available models for the newly selected agent
+        let initial = list_available_models(agent);
+        self.models = initial.models;
+        self.models_warning = initial.warning;
+
+        // Auto-select a valid model for this agent
+        let valid = self
+            .settings
+            .model
+            .as_deref()
+            .is_some_and(|cur| self.models.iter().any(|m| m.id == cur));
+        if !valid {
+            let def = self
+                .models
+                .first()
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| default_model_for_agent(agent).to_string());
+            self.settings.model = Some(def.clone());
+            self.settings_model_edit = TextEdit::new(def);
+        } else if let Some(cur) = &self.settings.model {
+            self.settings_model_edit = TextEdit::new(cur.clone());
+        }
+
         let _ = save_app_settings(&self.settings);
 
-        if !self.is_headless_scene {
-            self.models_loading = true;
-            self.spawn_bg(move |tx, waker| {
-                let result = list_available_models(agent);
-                let _ = tx.send(BackgroundMsg::ModelsLoaded { agent, result });
-                if let Some(w) = waker {
-                    w();
-                }
-            });
+        if let Some(w) = &self.waker {
+            w();
+        }
+
+        // Also spawn a background query in case CLI models take a moment to enumerate
+        let active = agent;
+        self.models_loading = true;
+        self.spawn_bg(move |tx, waker| {
+            let result = list_available_models(active);
+            let _ = tx.send(BackgroundMsg::ModelsLoaded { agent: active, result });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn select_model(&mut self, model_id: &str) {
+        let trimmed = model_id.trim();
+        self.settings.model = Some(trimmed.to_string());
+        self.settings_model_edit = TextEdit::new(trimmed);
+        let _ = save_app_settings(&self.settings);
+        if let Some(w) = &self.waker {
+            w();
         }
     }
 
@@ -1283,18 +1318,7 @@ impl AppState {
                 reason: Some("Set OPENAI_API_KEY or run `codex login`.".into()),
             },
         ];
-        self.models = vec![
-            ModelOption {
-                id: "anthropic/claude-sonnet-4-5".into(),
-                label: "claude-sonnet-4-5 (anthropic)".into(),
-                provider: Some("anthropic".into()),
-            },
-            ModelOption {
-                id: "anthropic/claude-opus-4-5".into(),
-                label: "claude-opus-4-5 (anthropic)".into(),
-                provider: Some("anthropic".into()),
-            },
-        ];
+        self.models = list_available_models(self.settings.code_agent).models;
         self.cache_stats = CacheStats {
             pull_request_details: 18,
             pull_request_diffs: 14,
