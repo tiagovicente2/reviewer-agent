@@ -10,13 +10,19 @@ pub mod workspace;
 
 use std::time::Duration;
 
-use rune::{col, icon, row, text, Color, Cx, El, ScrollSpec, Spring, TextStyle};
+use rune::{
+    col, icon, row, text, Color, Cursor, Curve, Cx, Easing, Edge, El, ScrollSpec, Spring,
+    TextStyle, Transition, Tx,
+};
 use rune_kit::shell::{PaneMotion, SidebarPeek, SidebarToggle, SplitView};
-use rune_kit::{Badge, BadgeVariant, ControlSize, Kit, Toast, ToastRegion};
+use rune_kit::toast_stack::{
+    ToastPlacement, CONTENT_FADE_SECS, FADE_SECS, MOVE_SECS, PEEK, VISIBLE,
+};
+use rune_kit::{Badge, BadgeVariant, ControlSize, Kit};
 use rune_theme_opencode::icons;
 
 use crate::model::{ReviewSeverity, Tone, VerdictRecommendation};
-use crate::state::{AppState, Screen};
+use crate::state::{AppState, Screen, ToastClickAction, ToastItem};
 
 pub fn scroll_y(child: El) -> El {
     col().scroll(ScrollSpec { stick_bottom: false }).child(child)
@@ -83,30 +89,209 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     modals::build(s, k, &mut layer);
 
-    if !s.toasts.is_empty() {
-        let mut region = ToastRegion::new();
-        for item in &s.toasts {
-            let toast_id = item.id;
-            let lead_icon = match item.tone {
-                Tone::Success => icon(&icons::CIRCLE_CHECK, 16.0).color(k.c.success.fg),
-                Tone::Warning => icon(&icons::WARNING, 16.0).color(k.c.warning.fg),
-                Tone::Error | Tone::Danger => icon(&icons::CIRCLE_BAN_SIGN, 16.0).color(k.c.danger.fg),
-                Tone::Info => icon(&icons::INFO, 16.0).color(k.c.info.fg),
-            };
-            let mut t = Toast::new(format!("toast-{toast_id}"), item.title.clone())
-                .lead(lead_icon)
-                .on_close(move |s: &mut AppState| {
-                    s.toasts.retain(|x| x.id != toast_id);
-                });
-            if let Some(desc) = &item.description {
-                t = t.description(desc.clone());
-            }
-            region = region.toast(t.build(k));
-        }
-        layer.push(region.build(k));
+    if let Some(region) = build_toast_region(s, k) {
+        layer.push(region);
     }
 
     rune_kit::root(base, layer)
+}
+
+fn toast_lead_icon(tone: Tone, k: &Kit) -> El {
+    match tone {
+        Tone::Success => icon(&icons::CIRCLE_CHECK, 16.0).color(k.c.success.fg),
+        Tone::Warning => icon(&icons::WARNING, 16.0).color(k.c.warning.fg),
+        Tone::Error | Tone::Danger => icon(&icons::CIRCLE_BAN_SIGN, 16.0).color(k.c.danger.fg),
+        Tone::Info => icon(&icons::INFO, 16.0).color(k.c.info.fg),
+    }
+}
+
+fn toast_action_label(action: ToastClickAction) -> Option<&'static str> {
+    match action {
+        ToastClickAction::OpenErrorLog => Some("Open error log"),
+        ToastClickAction::OpenReviewTab => Some("Open AI Review"),
+        ToastClickAction::Dismiss => None,
+    }
+}
+
+fn build_toast_card(
+    toast_id: u64,
+    item: &ToastItem,
+    placement: ToastPlacement,
+    measured: bool,
+    k: &Kit,
+) -> El {
+    let move_anim = Curve::tween(MOVE_SECS, Easing::cubic(0.2, 0.0, 0.0, 1.0));
+    let fade_anim = Curve::tween(FADE_SECS, Easing::EASE_OUT);
+    let content_anim = Curve::tween(CONTENT_FADE_SECS, Easing::EASE);
+    let click_action = item.action;
+
+    let mut copy = col().grow(1.0).shrink().gap(3.0).child(
+        text(item.title.clone())
+            .font(k.ty.ui_medium)
+            .color(k.c.text_base)
+            .wrap(),
+    );
+    if let Some(desc) = &item.description {
+        copy = copy.child(
+            text(desc.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap(),
+        );
+    }
+    if let Some(action_label) = toast_action_label(click_action) {
+        let mut action_chip = row()
+            .key(format!("toast-action-{toast_id}"))
+            .self_start()
+            .mt(4.0)
+            .px(8.0)
+            .py(3.0)
+            .radius(5.0)
+            .border(1.0, k.c.border_weak)
+            .fill(k.c.layer_02)
+            .cursor(Cursor::Pointer)
+            .child(
+                text(action_label)
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            );
+        if placement.visible {
+            action_chip = action_chip.on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                s.trigger_toast_press(toast_id, click_action, tx);
+            });
+        }
+        copy = copy.child(k.interactive(action_chip));
+    }
+
+    let mut close_btn = col()
+        .key(format!("toast-close-{toast_id}"))
+        .padding(4.0)
+        .radius(4.0)
+        .cursor(Cursor::Pointer)
+        .child(icon(&icons::CLOSE, 13.0).color(k.c.text_muted));
+    if placement.visible {
+        close_btn = close_btn.on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            s.dismiss_toast(toast_id, tx);
+        });
+    }
+    let close_btn = k.interactive(close_btn);
+
+    let mut content = row()
+        .w_full()
+        .padding(12.0)
+        .gap(10.0)
+        .items_start()
+        .opacity(if placement.content { 1.0 } else { 0.0 })
+        .opacity_motion(content_anim)
+        .child(col().pt(2.0).child(toast_lead_icon(item.tone, k)))
+        .child(copy)
+        .child(close_btn)
+        .on_layout(move |s: &mut AppState, rect: [f32; 4]| {
+            s.record_toast_height(toast_id, rect[3]);
+        });
+
+    let clamp_height = measured || !placement.content;
+    if clamp_height {
+        content = content.pin(Some(0.0), Some(0.0), Some(0.0), None);
+    }
+
+    let border_color = if matches!(item.tone, Tone::Error | Tone::Danger) {
+        k.c.danger.border
+    } else {
+        k.c.border_weak
+    };
+
+    let mut clipped_inner = col().w_full().clip_rounded(8.0).child(content);
+    let mut card = col()
+        .key(format!("toast-{toast_id}"))
+        .w_full()
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(1.0, border_color)
+        .cursor(Cursor::Pointer);
+    if clamp_height {
+        clipped_inner = clipped_inner.h_full();
+        card = card.h_full();
+    }
+    card = card.child(clipped_inner);
+    if placement.visible {
+        card = card.on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            s.trigger_toast_press(toast_id, click_action, tx);
+        });
+    }
+    let surface = k.elevate(k.interactive(card), &k.elevation.floating);
+
+    let mut slot = col()
+        .key(format!("toast-slot-{toast_id}"))
+        .pin(None, None, Some(0.0), Some(0.0))
+        .w(320.0);
+    if clamp_height {
+        slot = slot.h(placement.height);
+    }
+    slot
+        .paint_order(-(placement.index as i16))
+        .origin(0.5, 0.0)
+        .scale(placement.scale)
+        .scale_motion(move_anim)
+        .offset(0.0, -placement.lift)
+        .offset_motion(move_anim)
+        .opacity(if placement.visible { 1.0 } else { 0.0 })
+        .opacity_motion(fade_anim)
+        .motion(Spring::new(MOVE_SECS, 0.0))
+        .transition(Transition::move_edge(Edge::Bottom))
+        .child(surface)
+}
+
+fn build_toast_region(s: &AppState, k: &Kit) -> Option<El> {
+    let entries = s.toast_stack.entries();
+    if entries.is_empty() {
+        return None;
+    }
+
+    let front_h = entries
+        .last()
+        .map(|front| s.toast_height(front.id))
+        .unwrap_or(56.0);
+    let region_h = if s.toast_stack.stack().expanded() {
+        entries
+            .iter()
+            .rev()
+            .take(VISIBLE)
+            .filter_map(|entry| {
+                s.toast_stack
+                    .place(entry.id, |id| s.toast_height(id))
+                    .map(|p| p.lift + s.toast_height(entry.id))
+            })
+            .reduce(f32::max)
+            .unwrap_or(front_h)
+    } else {
+        front_h + (entries.len().min(VISIBLE).saturating_sub(1) as f32) * PEEK
+    };
+
+    let mut region = col()
+        .key("toast-region")
+        .pin(None, None, Some(32.0), Some(48.0))
+        .w(320.0)
+        .h(region_h)
+        .motion(Spring::new(MOVE_SECS, 0.0))
+        .on_hover_change(|s: &mut AppState, hovered: bool, tx: &mut Tx| {
+            s.set_toast_hover(hovered, tx);
+        });
+
+    for entry in entries {
+        if let Some(placement) = s.toast_stack.place(entry.id, |id| s.toast_height(id)) {
+            let measured = s.toast_heights.contains_key(&entry.id);
+            region = region.child(build_toast_card(
+                entry.id,
+                &entry.options,
+                placement,
+                measured,
+                k,
+            ));
+        }
+    }
+
+    Some(region)
 }
 
 pub fn severity_colors(k: &Kit, severity: ReviewSeverity) -> (Color, Color, Color) {

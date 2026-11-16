@@ -8,6 +8,7 @@ use std::thread;
 use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 use rune_kit::diff::{self, Annotation, DiffMode, DiffState, FileDiff, LineRange, LineRef, Side};
 use rune_kit::shell::PaneState;
+use rune_kit::toast_stack::{ToastEffect, ToastEvent, ToastStack};
 use rune_kit::{FileNode, FileTree, TreeModel};
 
 use crate::agent::{
@@ -124,12 +125,20 @@ pub enum ActiveModal {
     ErrorLog,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToastClickAction {
+    #[default]
+    Dismiss,
+    OpenErrorLog,
+    OpenReviewTab,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToastItem {
-    pub id: u64,
     pub tone: Tone,
     pub title: String,
     pub description: Option<String>,
+    pub action: ToastClickAction,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -300,8 +309,8 @@ pub struct AppState {
 
     // Modals, Toasts, Cache & Diagnostics
     pub modal: ActiveModal,
-    pub toasts: Vec<ToastItem>,
-    pub next_toast_id: u64,
+    pub toast_stack: ToastStack<ToastItem>,
+    pub toast_heights: HashMap<u64, f32>,
     pub cache_stats: CacheStats,
     pub error_log: Vec<ErrorLogEntry>,
     pub next_error_id: u64,
@@ -415,8 +424,8 @@ impl Default for AppState {
             inline_submitting: false,
 
             modal: ActiveModal::None,
-            toasts: Vec::new(),
-            next_toast_id: 1,
+            toast_stack: ToastStack::default(),
+            toast_heights: HashMap::new(),
             cache_stats: CacheStats::default(),
             error_log: Vec::new(),
             next_error_id: 1,
@@ -430,6 +439,47 @@ impl Default for AppState {
 }
 
 impl AppState {
+    fn default_toast_action(tone: Tone, title: &str) -> ToastClickAction {
+        if matches!(tone, Tone::Error | Tone::Danger) {
+            ToastClickAction::OpenErrorLog
+        } else if title == "AI review ready" {
+            ToastClickAction::OpenReviewTab
+        } else {
+            ToastClickAction::Dismiss
+        }
+    }
+
+    fn toast_duration_secs(tone: Tone) -> Option<f64> {
+        match tone {
+            Tone::Error | Tone::Danger => Some(8.0),
+            Tone::Warning => Some(6.0),
+            Tone::Success | Tone::Info => Some(4.5),
+        }
+    }
+
+    fn prune_toast_heights(&mut self) {
+        let live: HashSet<u64> = self.toast_stack.entries().iter().map(|e| e.id).collect();
+        self.toast_heights.retain(|id, _| live.contains(id));
+    }
+
+    fn apply_toast_effects(
+        &mut self,
+        effects: impl IntoIterator<Item = ToastEffect>,
+        tx: &mut Tx,
+    ) {
+        let mut removed = false;
+        for effect in effects {
+            match effect {
+                ToastEffect::Closed(_) => removed = true,
+                ToastEffect::WakeAt(due) => tx.wake_at(due),
+                ToastEffect::Pulse(_) => {}
+            }
+        }
+        if removed {
+            self.prune_toast_heights();
+        }
+    }
+
     pub fn push_toast(
         &mut self,
         tone: Tone,
@@ -437,18 +487,121 @@ impl AppState {
         description: Option<String>,
         tx: &mut Tx,
     ) {
-        let id = self.next_toast_id;
-        self.next_toast_id += 1;
-        self.toasts.push(ToastItem {
-            id,
+        self.push_toast_with_duration(tone, title, description, Self::toast_duration_secs(tone), tx);
+    }
+
+    pub fn push_toast_with_duration(
+        &mut self,
+        tone: Tone,
+        title: impl Into<String>,
+        description: Option<String>,
+        secs: Option<f64>,
+        tx: &mut Tx,
+    ) {
+        let title = title.into();
+        let action = Self::default_toast_action(tone, &title);
+        let key = format!(
+            "{tone:?}:{title}:{}",
+            description.as_deref().unwrap_or("")
+        );
+        let options = ToastItem {
             tone,
-            title: title.into(),
+            title,
             description,
+            action,
+        };
+        let effects = self.toast_stack.step(ToastEvent::Shown {
+            key,
+            options,
+            secs,
+            now: tx.clock(),
         });
-        if self.toasts.len() > 3 {
-            self.toasts.remove(0);
+        self.apply_toast_effects(effects, tx);
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64, tx: &mut Tx) {
+        let effects = self.toast_stack.step(ToastEvent::Dismissed {
+            id: Some(id),
+            now: tx.clock(),
+        });
+        self.toast_heights.remove(&id);
+        self.apply_toast_effects(effects, tx);
+    }
+
+    pub fn trigger_toast_press(&mut self, id: u64, action: ToastClickAction, tx: &mut Tx) {
+        match action {
+            ToastClickAction::OpenErrorLog => {
+                self.modal = ActiveModal::ErrorLog;
+            }
+            ToastClickAction::OpenReviewTab => {
+                self.active_tab = WorkspaceTab::Review;
+            }
+            ToastClickAction::Dismiss => {}
         }
-        let _ = tx;
+        self.dismiss_toast(id, tx);
+    }
+
+    pub fn set_toast_hover(&mut self, hovered: bool, tx: &mut Tx) {
+        let event = if hovered {
+            ToastEvent::PointerOver { now: tx.clock() }
+        } else {
+            ToastEvent::PointerLeft { now: tx.clock() }
+        };
+        let effects = self.toast_stack.step(event);
+        self.apply_toast_effects(effects, tx);
+    }
+
+    pub fn collapse_toast_stack_on_escape(&mut self, tx: &mut Tx) -> bool {
+        if !self.toast_stack.stack().expanded() {
+            return false;
+        }
+        let effects = self.toast_stack.step(ToastEvent::Escape { now: tx.clock() });
+        self.apply_toast_effects(effects, tx);
+        true
+    }
+
+    pub fn tick_toasts(&mut self, tx: &mut Tx) -> bool {
+        let before = self.toast_stack.entries().len();
+        let effects = self.toast_stack.step(ToastEvent::Tick { now: tx.clock() });
+        self.apply_toast_effects(effects, tx);
+        self.toast_stack.entries().len() != before
+    }
+
+    pub fn estimated_toast_height(item: &ToastItem) -> f32 {
+        let mut h = 24.0 + 20.0;
+        if item.title.chars().count() > 30 {
+            h += 18.0;
+        }
+        if let Some(desc) = &item.description {
+            let lines = ((desc.chars().count() as f32) / 34.0).ceil().max(1.0);
+            h += 3.0 + lines * 16.0;
+        }
+        if item.action != ToastClickAction::Dismiss {
+            h += 28.0;
+        }
+        h
+    }
+
+    pub fn toast_height(&self, id: u64) -> f32 {
+        if let Some(&h) = self.toast_heights.get(&id) {
+            return h;
+        }
+        self.toast_stack
+            .entries()
+            .iter()
+            .find(|e| e.id == id)
+            .map(|e| Self::estimated_toast_height(&e.options))
+            .unwrap_or(56.0)
+    }
+
+    pub fn record_toast_height(&mut self, id: u64, height: f32) {
+        if !height.is_finite() || height <= 1.0 {
+            return;
+        }
+        let prev = self.toast_heights.get(&id).copied().unwrap_or(0.0);
+        if (prev - height).abs() > 0.5 {
+            self.toast_heights.insert(id, height);
+        }
     }
 
     pub fn log_error(&mut self, context: impl Into<String>, message: impl Into<String>) {
@@ -2592,7 +2745,41 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
                 self.screen = Screen::Onboarding;
                 self.onboarding_step = 0;
             }
+            "toasts" => {
+                self.seed_demo_toast_stack(false);
+            }
+            "toasts-expanded" => {
+                self.seed_demo_toast_stack(true);
+            }
             _ => {}
+        }
+    }
+
+    fn seed_demo_toast_stack(&mut self, expanded: bool) {
+        let mut tx = Tx::default();
+        self.push_toast_with_duration(
+            Tone::Info,
+            "Synced 12 pull requests",
+            Some("Updated anomalyco/opencode and anomalyco/rune inboxes.".into()),
+            None,
+            &mut tx,
+        );
+        self.push_toast_with_duration(
+            Tone::Success,
+            "AI review ready",
+            Some("Identified 3 finding(s) on anomalyco/opencode#142.".into()),
+            None,
+            &mut tx,
+        );
+        self.push_toast_with_duration(
+            Tone::Error,
+            "AI review generation failed",
+            Some("Pi timed out waiting for tool output.".into()),
+            None,
+            &mut tx,
+        );
+        if expanded {
+            self.set_toast_hover(true, &mut tx);
         }
     }
 }
@@ -2866,5 +3053,75 @@ mod tests {
         let team_rune = state.filtered_prs();
         assert_eq!(team_rune.len(), 1);
         assert_eq!(team_rune[0].number, 51);
+    }
+
+    #[test]
+    fn toast_stack_stacks_expands_and_handles_press_actions() {
+        use rune_kit::toast_stack::{PEEK, SHRINK, ToastStackState};
+
+        let mut state = AppState::default();
+        let mut tx = Tx::default();
+
+        state.push_toast(Tone::Info, "Synced 12 pull requests", None, &mut tx);
+        state.push_toast(Tone::Success, "AI review ready", None, &mut tx);
+        state.push_toast(
+            Tone::Error,
+            "AI review generation failed",
+            Some("timed out".into()),
+            &mut tx,
+        );
+
+        let entries = state.toast_stack.entries();
+        assert_eq!(entries.len(), 3);
+        let oldest_id = entries[0].id;
+        let middle_id = entries[1].id;
+        let newest_id = entries[2].id;
+        assert_eq!(state.toast_stack.stack(), ToastStackState::Collapsed);
+
+        let p_front = state.toast_stack.place(newest_id, |id| state.toast_height(id)).unwrap();
+        let p_mid = state.toast_stack.place(middle_id, |id| state.toast_height(id)).unwrap();
+        let p_old = state.toast_stack.place(oldest_id, |id| state.toast_height(id)).unwrap();
+
+        assert_eq!(p_front.index, 0);
+        assert_eq!(p_front.lift, 0.0);
+        assert_eq!(p_front.scale, 1.0);
+        assert!(p_front.content);
+
+        assert_eq!(p_mid.index, 1);
+        assert_eq!(p_mid.lift, PEEK);
+        assert!((p_mid.scale - (1.0 - SHRINK)).abs() < 1e-6);
+        assert!(!p_mid.content);
+
+        assert_eq!(p_old.index, 2);
+        assert_eq!(p_old.lift, 2.0 * PEEK);
+        assert!((p_old.scale - (1.0 - 2.0 * SHRINK)).abs() < 1e-6);
+        assert!(!p_old.content);
+
+        // Hover expands all notifications cleanly with visible content
+        state.set_toast_hover(true, &mut tx);
+        assert!(state.toast_stack.stack().expanded());
+        let p_mid_exp = state.toast_stack.place(middle_id, |id| state.toast_height(id)).unwrap();
+        assert!(p_mid_exp.lift > PEEK);
+        assert_eq!(p_mid_exp.scale, 1.0);
+        assert!(p_mid_exp.content);
+
+        // Escape collapses back
+        assert!(state.collapse_toast_stack_on_escape(&mut tx));
+        assert_eq!(state.toast_stack.stack(), ToastStackState::Collapsed);
+
+        // Pressing Error toast opens ErrorLog modal and dismisses that toast
+        let front_action = state.toast_stack.entries()[2].options.action;
+        assert_eq!(front_action, ToastClickAction::OpenErrorLog);
+        state.trigger_toast_press(newest_id, front_action, &mut tx);
+        assert_eq!(state.modal, ActiveModal::ErrorLog);
+        assert_eq!(state.toast_stack.entries().len(), 2);
+
+        // Pressing "AI review ready" toast switches to Review tab and dismisses
+        state.modal = ActiveModal::None;
+        let review_action = state.toast_stack.entries()[1].options.action;
+        assert_eq!(review_action, ToastClickAction::OpenReviewTab);
+        state.trigger_toast_press(middle_id, review_action, &mut tx);
+        assert_eq!(state.active_tab, WorkspaceTab::Review);
+        assert_eq!(state.toast_stack.entries().len(), 1);
     }
 }

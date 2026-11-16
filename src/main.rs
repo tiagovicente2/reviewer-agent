@@ -26,6 +26,8 @@ const SCENES: &[SceneDef] = &[
     ("loading", |s| s.load_demo_scene("loading")),
     ("settings", |s| s.load_demo_scene("settings")),
     ("onboarding", |s| s.load_demo_scene("onboarding")),
+    ("toasts", |s| s.load_demo_scene("toasts")),
+    ("toasts-expanded", |s| s.load_demo_scene("toasts-expanded")),
 ];
 
 fn init() -> AppState {
@@ -44,13 +46,18 @@ fn setup(s: &mut AppState, waker: Waker) {
 }
 
 fn poll(s: &mut AppState, _elapsed: f64, tx: &mut Tx) -> bool {
-    s.drain_background(tx)
+    let bg = s.drain_background(tx);
+    let toast = s.tick_toasts(tx);
+    bg || toast
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
         if s.modal != ActiveModal::None {
             s.modal = ActiveModal::None;
+            return true;
+        }
+        if s.collapse_toast_stack_on_escape(tx) {
             return true;
         }
         if s.instruction_select_open {
@@ -191,6 +198,7 @@ mod tests {
                 "modal" => "modal-confirm-submit",
                 "generating" => "activity-drawer",
                 "loading" => "overview-loading-desc",
+                "toasts" | "toasts-expanded" => "toast-region",
                 _ => "pr-subheader",
             };
             assert!(
