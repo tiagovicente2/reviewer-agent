@@ -41,7 +41,6 @@ try {
   }
 
   $Launcher = Get-ChildItem -Path $InstallDir -Recurse -File -Filter 'reviewer-agent.exe' | Select-Object -First 1
-  if (-not $Launcher) { $Launcher = Get-ChildItem -Path $InstallDir -Recurse -File -Filter 'Reviewer Agent.exe' | Select-Object -First 1 }
   if (-not $Launcher) { throw 'app executable not found in release artifact' }
 
   $StartMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
@@ -51,8 +50,7 @@ try {
   $Shortcut.TargetPath = $Launcher.FullName
   $Shortcut.WorkingDirectory = Split-Path $Launcher.FullName
   $Shortcut.Description = 'AI-assisted GitHub pull request review drafts'
-  $Icon = Get-ChildItem -Path $InstallDir -Recurse -File -Filter 'appIcon.ico' | Select-Object -First 1
-  if (-not $Icon) { $Icon = Get-ChildItem -Path $InstallDir -Recurse -File -Filter 'icon.ico' | Select-Object -First 1 }
+  $Icon = Get-ChildItem -Path $InstallDir -Recurse -File -Filter 'icon.ico' | Select-Object -First 1
   if ($Icon) { $Shortcut.IconLocation = $Icon.FullName }
   $Shortcut.Save()
 

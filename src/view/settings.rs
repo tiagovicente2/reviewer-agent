@@ -1,4 +1,4 @@
-use rune::{col, icon, row, text, El, TextEdit, Tx};
+use rune::{col, icon, row, text, El, FileDialogOptions, TextEdit, Tx};
 use rune_kit::shell::Page;
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
@@ -8,19 +8,26 @@ use rune_theme_opencode::icons;
 
 use crate::agent::{list_agent_availability, list_available_models};
 use crate::github::check_auth_status;
-use crate::model::{CodeAgent, ColorMode, ReviewLanguage};
+use crate::model::{CodeAgent, ColorMode, ReviewLanguage, Tone};
 use crate::state::{ActiveModal, AppState, BackgroundMsg, Screen};
 use crate::storage::save_app_settings;
 use crate::view::{mono_small, scroll_y};
 
 pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
     let c = &k.c;
+    let dirty = s.is_settings_dirty();
 
     let back = Button::new("Back to Workspace")
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
         .icon(&icons::ARROW_LEFT)
-        .on_press(|s: &mut AppState| s.screen = Screen::Workspace)
+        .on_press(|s: &mut AppState| {
+            if s.is_settings_dirty() {
+                s.modal = ActiveModal::ConfirmDiscardSettings;
+            } else {
+                s.screen = Screen::Workspace;
+            }
+        })
         .build(k)
         .key("settings-back-btn");
 
@@ -33,6 +40,20 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
         })
         .build(k)
         .key("settings-save-btn");
+
+    let trailing = row()
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(if dirty {
+                "Unsaved export folder changes"
+            } else {
+                "All changes saved"
+            })
+            .font(k.ty.small)
+            .color(if dirty { c.warning.fg } else { c.text_faint }),
+        )
+        .child(save_btn);
 
     // 1. Appearance Section
     let color_idx = match s.settings.color_mode {
@@ -332,6 +353,36 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
         .build(k)
         .key("settings-export-dir-input");
 
+    let browse_dir_btn = Button::new("Browse...")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .icon(&icons::FOLDER)
+        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+            let cur = s.settings_export_dir_edit.text.trim();
+            let dir = (!cur.is_empty()).then(|| std::path::PathBuf::from(cur));
+            let options = FileDialogOptions {
+                title: "Select Review Export Folder".into(),
+                directory: dir,
+                ..Default::default()
+            };
+            tx.open_folder(options, |s: &mut AppState, result, tx| match result {
+                Ok(Some(path)) => {
+                    s.settings_export_dir_edit = TextEdit::new(path.to_string_lossy().as_ref());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    s.push_toast(
+                        Tone::Error,
+                        "Failed to open folder picker",
+                        Some(err.to_string()),
+                        tx,
+                    );
+                }
+            });
+        })
+        .build(k)
+        .key("settings-export-dir-browse");
+
     let preferences_card = section_card(
         k,
         "preferences-card",
@@ -360,7 +411,14 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                             .font(k.ty.ui_medium)
                             .color(c.text_base),
                     )
-                    .child(export_dir_input),
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(export_dir_input.grow(1.0).min_w(0.0))
+                            .child(browse_dir_btn),
+                    ),
             ),
     );
 
@@ -429,6 +487,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                                 .on_press(move |s: &mut AppState| {
                                     if idx < s.settings.custom_instructions.len() {
                                         s.settings.custom_instructions.remove(idx);
+                                        s.sync_selected_instruction();
                                         let _ = save_app_settings(&s.settings);
                                     }
                                 })
@@ -616,7 +675,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
     Page::new(body)
         .title("Settings")
         .leading(back)
-        .trailing(save_btn)
+        .trailing(trailing)
         .titlebar_inset(inset)
         .frame_inset(8.0)
         .toolbar_in_panel()

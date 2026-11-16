@@ -30,45 +30,51 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm run build:canary
-
-      - name: Locate app bundle
-        id: locate
-        shell: bash
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
         run: |
-          set -euo pipefail
-          app_dir="$(find artifacts -mindepth 1 -maxdepth 3 -type d \( -name 'linux-unpacked' -o -name 'win-unpacked' -o -name 'Reviewer Agent.app' -o -name 'ReviewerAgent.app' \) | head -n 1 || true)"
-          if [[ -z "$app_dir" ]]; then
-            app_dir="$(find artifacts -mindepth 1 -maxdepth 3 -type d | head -n 1 || true)"
-          fi
-          if [[ -z "$app_dir" ]]; then
-            echo "Could not locate built app under artifacts/" >&2
-            find artifacts -maxdepth 4 -print >&2
-            exit 1
-          fi
-          echo "app_dir=$app_dir" >> "$GITHUB_OUTPUT"
-          echo "app_name=$(basename "$app_dir")" >> "$GITHUB_OUTPUT"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libvulkan-dev
 
-      - name: Package tar.gz
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Stage release bundle (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           set -euo pipefail
-          tar -czf "reviewer-agent-${{ matrix.artifact }}.tar.gz" -C "$(dirname '${{ steps.locate.outputs.app_dir }}')" "${{ steps.locate.outputs.app_name }}"
+          stage="dist/reviewer-agent-${{ matrix.artifact }}"
+          mkdir -p "$stage"
+          cp target/release/reviewer-agent "$stage/reviewer-agent"
+          chmod +x "$stage/reviewer-agent"
+          cp assets/icon.png "$stage/icon.png"
+          tar -czf "reviewer-agent-${{ matrix.artifact }}.tar.gz" -C dist "reviewer-agent-${{ matrix.artifact }}"
 
-      - name: Package zip
+      - name: Stage release bundle (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          Compress-Archive -Path "${{ steps.locate.outputs.app_dir }}" -DestinationPath "reviewer-agent-${{ matrix.artifact }}.zip" -Force
+          $stage = "dist/reviewer-agent-${{ matrix.artifact }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/reviewer-agent.exe" "$stage/reviewer-agent.exe"
+          Copy-Item "assets/icon.ico" "$stage/icon.ico"
+          Copy-Item "assets/icon.png" "$stage/icon.png"
+          Compress-Archive -Path $stage -DestinationPath "reviewer-agent-${{ matrix.artifact }}.zip" -Force
 
       - uses: actions/upload-artifact@v4
         with:

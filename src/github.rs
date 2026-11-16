@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -14,7 +15,9 @@ use crate::policy::{
     build_finding_comment_key, build_thread_comment_keys, format_finding_comment_body,
     is_publishable_finding, sanitize_review_text,
 };
-use crate::process::run_command;
+use crate::process::{
+    command_exists, run_command, run_command_bytes, run_command_streaming_cancellable,
+};
 use crate::storage::{now_iso_timestamp, PullRequestCache};
 
 const GH_ENV: &[(&str, &str)] = &[("GH_PROMPT_DISABLED", "1")];
@@ -45,33 +48,34 @@ pub fn parse_pull_request_query(query: &str) -> Option<ParsedPrRef> {
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
-            if is_valid_slug(owner) && is_valid_slug(repo) {
-                if let Ok(number) = num_str.parse::<u64>() {
-                    if number > 0 {
-                        return Some(ParsedPrRef {
-                            repo: format!("{owner}/{repo}"),
-                            number,
-                        });
-                    }
-                }
+            if is_valid_slug(owner)
+                && is_valid_slug(repo)
+                && let Ok(number) = num_str.parse::<u64>()
+                && number > 0
+            {
+                return Some(ParsedPrRef {
+                    repo: format!("{owner}/{repo}"),
+                    number,
+                });
             }
         }
     }
 
-    // Check <owner>/<repo>#<number>
-    if let Some((repo_part, num_part)) = trimmed.split_once('#') {
-        if let Some((owner, repo)) = repo_part.split_once('/') {
-            if is_valid_slug(owner) && is_valid_slug(repo) {
-                if let Ok(number) = num_part.trim().parse::<u64>() {
-                    if number > 0 {
-                        return Some(ParsedPrRef {
-                            repo: format!("{owner}/{repo}"),
-                            number,
-                        });
-                    }
-                }
-            }
-        }
+    // Check <owner>/<repo>#<number> or <owner>/<repo> <number>
+    let pair = trimmed
+        .split_once('#')
+        .or_else(|| trimmed.split_once(char::is_whitespace));
+    if let Some((repo_part, num_part)) = pair
+        && let Some((owner, repo)) = repo_part.trim().split_once('/')
+        && is_valid_slug(owner)
+        && is_valid_slug(repo)
+        && let Ok(number) = num_part.trim().trim_start_matches('#').parse::<u64>()
+        && number > 0
+    {
+        return Some(ParsedPrRef {
+            repo: format!("{owner}/{repo}"),
+            number,
+        });
     }
 
     None
@@ -83,19 +87,79 @@ fn is_valid_slug(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
-pub fn rewrite_github_asset_urls(markdown: &str, repo: &str, head_ref: &str) -> String {
-    if markdown.trim().is_empty() || repo.trim().is_empty() {
-        return markdown.to_string();
+fn resolve_asset_url(target: &str, repo: &str, head_ref: &str) -> String {
+    let trimmed = target.trim();
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+    {
+        return trimmed.to_string();
+    }
+    let clean = trimmed.trim_start_matches("./").trim_start_matches('/');
+    if clean.starts_with("user-attachments/assets/") {
+        return format!("https://github.com/{clean}");
+    }
+    if clean.starts_with("assets/") && !repo.trim().is_empty() {
+        return format!("https://github.com/{repo}/{clean}");
     }
     let branch = if head_ref.trim().is_empty() {
         "HEAD"
     } else {
         head_ref.trim()
     };
-    let raw_base = format!("https://raw.githubusercontent.com/{repo}/{branch}/");
+    format!("https://raw.githubusercontent.com/{repo}/{branch}/{clean}")
+}
+
+fn convert_html_imgs_to_markdown(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+
+    while let Some(rel_start) = lower[pos..].find("<img") {
+        let start = pos + rel_start;
+        out.push_str(&input[pos..start]);
+        let after_tag = &input[start..];
+        let Some(rel_end) = after_tag.find('>') else {
+            out.push_str(after_tag);
+            pos = input.len();
+            break;
+        };
+        let tag = &after_tag[..=rel_end];
+        if let Some(src) = extract_html_attr(tag, "src") {
+            let alt = extract_html_attr(tag, "alt").unwrap_or_else(|| "image".to_string());
+            out.push_str(&format!("![{alt}]({src})"));
+        } else {
+            out.push_str(tag);
+        }
+        pos = start + rel_end + 1;
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let idx = lower.find(&needle)?;
+    let rest = tag[idx + needle.len()..].trim_start();
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let after_q = &rest[quote.len_utf8()..];
+        let end = after_q.find(quote)?;
+        return Some(after_q[..end].trim().to_string());
+    }
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    Some(rest[..end].trim_end_matches(['/', '>']).to_string())
+}
+
+pub fn rewrite_github_asset_urls(markdown: &str, repo: &str, head_ref: &str) -> String {
+    if markdown.trim().is_empty() || repo.trim().is_empty() {
+        return markdown.to_string();
+    }
+    let with_md_imgs = convert_html_imgs_to_markdown(markdown);
     // Rewrite markdown relative image links ![alt](./path) or ![alt](assets/...)
-    let mut out = String::with_capacity(markdown.len());
-    let mut rest = markdown;
+    let mut out = String::with_capacity(with_md_imgs.len());
+    let mut rest = with_md_imgs.as_str();
     while let Some(idx) = rest.find("![") {
         out.push_str(&rest[..idx]);
         let after_bang = &rest[idx..];
@@ -104,19 +168,9 @@ pub fn rewrite_github_asset_urls(markdown: &str, repo: &str, head_ref: &str) -> 
             let after_paren = &after_bang[close_bracket + 2..];
             if let Some(end_paren) = after_paren.find(')') {
                 let target = after_paren[..end_paren].trim();
+                let target_url = target.split_whitespace().next().unwrap_or(target);
                 out.push_str(prefix);
-                if target.starts_with("http://")
-                    || target.starts_with("https://")
-                    || target.starts_with("data:")
-                {
-                    out.push_str(target);
-                } else {
-                    let clean = target
-                        .trim_start_matches("./")
-                        .trim_start_matches('/');
-                    out.push_str(&raw_base);
-                    out.push_str(clean);
-                }
+                out.push_str(&resolve_asset_url(target_url, repo, head_ref));
                 out.push(')');
                 rest = &after_paren[end_paren + 1..];
                 continue;
@@ -127,6 +181,96 @@ pub fn rewrite_github_asset_urls(markdown: &str, repo: &str, head_ref: &str) -> 
     }
     out.push_str(rest);
     out
+}
+
+pub fn extract_markdown_image_urls(markdown: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut rest = markdown;
+    while let Some(idx) = rest.find("![") {
+        let after_bang = &rest[idx + 2..];
+        if let Some(close_bracket) = after_bang.find("](") {
+            let after_paren = &after_bang[close_bracket + 2..];
+            if let Some(end_paren) = after_paren.find(')') {
+                let raw_target = after_paren[..end_paren].trim();
+                let url = raw_target
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(['<', '>']);
+                if (url.starts_with("https://") || url.starts_with("http://"))
+                    && !urls.iter().any(|u| u == url)
+                {
+                    urls.push(url.to_string());
+                }
+                rest = &after_paren[end_paren + 1..];
+                continue;
+            }
+        }
+        rest = after_bang;
+    }
+    urls
+}
+
+fn is_github_image_host(url: &str) -> bool {
+    let after_scheme = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or("");
+    let host = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com"
+            | "raw.githubusercontent.com"
+            | "user-images.githubusercontent.com"
+            | "private-user-images.githubusercontent.com"
+            | "avatars.githubusercontent.com"
+            | "repository-images.githubusercontent.com"
+    )
+}
+
+pub fn fetch_github_asset_bytes(url: &str) -> Result<Vec<u8>, String> {
+    if !is_github_image_host(url) {
+        return Err("Only GitHub asset URLs are fetched.".to_string());
+    }
+    if let Ok((bytes, _stderr, code)) = run_command_bytes(
+        "gh",
+        &[
+            "api",
+            url,
+            "--method",
+            "GET",
+            "--header",
+            "Accept: application/octet-stream",
+        ],
+        GH_ENV,
+        Duration::from_secs(20),
+    ) && code == 0
+        && !bytes.is_empty()
+    {
+        return Ok(bytes);
+    }
+
+    if command_exists("curl")
+        && let Ok((bytes, stderr, code)) = run_command_bytes(
+            "curl",
+            &["-fsSL", "--max-time", "15", url],
+            &[],
+            Duration::from_secs(20),
+        )
+    {
+        if code == 0 && !bytes.is_empty() {
+            return Ok(bytes);
+        }
+        if !stderr.trim().is_empty() {
+            return Err(stderr.trim().to_string());
+        }
+    }
+
+    Err(format!("Failed to download GitHub asset `{url}`."))
 }
 
 pub fn check_auth_status() -> GitHubAuthState {
@@ -223,7 +367,17 @@ fn fetch_viewer_login() -> Option<String> {
 }
 
 pub fn start_github_login() -> Result<GitHubAuthState, String> {
-    let _ = run_command(
+    start_github_login_streaming(None, |_| {})
+}
+
+pub fn start_github_login_streaming<F>(
+    cancel: Option<&AtomicBool>,
+    on_line: F,
+) -> Result<GitHubAuthState, String>
+where
+    F: FnMut(&str),
+{
+    let res = run_command_streaming_cancellable(
         "gh",
         &[
             "auth",
@@ -231,14 +385,28 @@ pub fn start_github_login() -> Result<GitHubAuthState, String> {
             "--hostname",
             "github.com",
             "--web",
+            "--clipboard",
             "--git-protocol",
             "https",
+            "--skip-ssh-key",
         ],
         Some("\n"),
         &[],
         Duration::from_secs(120),
+        cancel,
+        true,
+        on_line,
     )?;
-    Ok(check_auth_status())
+    let status = check_auth_status();
+    if !status.authenticated && !res.is_success() {
+        let msg = first_non_empty(&res.stderr, &res.stdout);
+        return Err(if msg.is_empty() {
+            "GitHub CLI authentication did not complete.".to_string()
+        } else {
+            msg
+        });
+    }
+    Ok(status)
 }
 
 pub fn list_review_requests() -> Result<Vec<GitHubPullRequestSummary>, String> {
@@ -262,7 +430,7 @@ query ReviewInbox {
         repository {
           nameWithOwner
         }
-        reviewRequests(first: 20) {
+        reviewRequests(first: 100) {
           nodes {
             requestedReviewer {
               __typename
@@ -272,6 +440,9 @@ query ReviewInbox {
               ... on Team {
                 name
                 slug
+                organization {
+                  login
+                }
               }
             }
           }
@@ -290,12 +461,11 @@ query ReviewInbox {
         Duration::from_secs(20),
     );
 
-    if let Ok(res) = res {
-        if res.is_success() {
-            if let Ok(items) = parse_review_inbox_graphql(&res.stdout) {
-                return Ok(items);
-            }
-        }
+    if let Ok(res) = res
+        && res.is_success()
+        && let Ok(items) = parse_review_inbox_graphql(&res.stdout)
+    {
+        return Ok(items);
     }
 
     // Fallback to `gh search prs`
@@ -463,7 +633,15 @@ pub fn search_pull_requests(
 
     match mode {
         SearchMode::Smart => {
-            args.push(trimmed.to_string());
+            if let Some((owner, repo)) = trimmed.split_once('/')
+                && !trimmed.contains(char::is_whitespace)
+                && is_valid_slug(owner)
+                && is_valid_slug(repo)
+            {
+                args.push(format!("--repo={trimmed}"));
+            } else {
+                args.push(trimmed.to_string());
+            }
         }
         SearchMode::Repo => {
             if trimmed.contains('/') {
@@ -566,39 +744,133 @@ pub fn get_pull_request_for_review(
     force_refresh: bool,
 ) -> Result<GitHubPullRequestDetails, String> {
     let cache = PullRequestCache::default();
-    if !force_refresh {
-        if let Some(mut cached) = cache.get_details(repo, pull_request_number) {
-            if cached.diff.is_empty() && !cached.head_sha.is_empty() {
-                if let Some(diff) = cache.get_diff(repo, pull_request_number, &cached.head_sha) {
-                    cached.diff = diff;
-                }
-            }
-            if !cached.diff.is_empty() {
-                return Ok(cached);
-            }
+    if !force_refresh
+        && let Some(mut cached) = cache.get_details(repo, pull_request_number)
+    {
+        if cached.diff.is_empty()
+            && !cached.head_sha.is_empty()
+            && let Some(diff) = cache.get_diff(repo, pull_request_number, &cached.head_sha)
+        {
+            cached.diff = diff;
+        }
+        if !cached.diff.is_empty() {
+            cached.body = rewrite_github_asset_urls(&cached.body, repo, &cached.head_ref_name);
+            return Ok(cached);
         }
     }
 
     let mut details = get_pull_request_details(repo, pull_request_number)?;
-    let diff = if !force_refresh && !details.head_sha.is_empty() {
-        if let Some(cached_diff) = cache.get_diff(repo, pull_request_number, &details.head_sha) {
-            cached_diff
-        } else {
-            get_pull_request_diff(repo, pull_request_number).unwrap_or_else(|err| {
-                eprintln!("Warning: could not fetch PR diff for {repo}#{pull_request_number}: {err}");
-                String::new()
-            })
-        }
+    let (diff, diff_error) = if !force_refresh
+        && !details.head_sha.is_empty()
+        && let Some(cached_diff) = cache.get_diff(repo, pull_request_number, &details.head_sha)
+    {
+        (cached_diff, None)
     } else {
-        get_pull_request_diff(repo, pull_request_number).unwrap_or_else(|err| {
-            eprintln!("Warning: could not fetch PR diff for {repo}#{pull_request_number}: {err}");
-            String::new()
-        })
+        get_pull_request_diff_with_fallback(repo, pull_request_number)
     };
 
     details.diff = diff;
+    details.diff_error = diff_error;
     let _ = cache.save_details(&details);
     Ok(details)
+}
+
+fn get_pull_request_diff_with_fallback(
+    repo: &str,
+    pull_request_number: u64,
+) -> (String, Option<String>) {
+    match get_pull_request_diff(repo, pull_request_number) {
+        Ok(diff) => (diff, None),
+        Err(primary_err) => {
+            if let Ok(Some(reconstructed)) =
+                fetch_paginated_pr_files_diff(repo, pull_request_number)
+            {
+                let note = Some(format!(
+                    "GitHub full diff endpoint failed ({primary_err}); loaded available per-file patches via Pull Request Files API."
+                ));
+                (reconstructed, note)
+            } else {
+                (String::new(), Some(primary_err))
+            }
+        }
+    }
+}
+
+pub fn build_unified_diff_from_pr_files_json(raw_json: &str) -> Result<Option<String>, String> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let mut files: Vec<Value> = Vec::new();
+    if let Ok(arr) = serde_json::from_str::<Vec<Value>>(trimmed) {
+        files.extend(arr);
+    } else {
+        // `gh api --paginate` concatenates multiple JSON arrays back to back (`[...][...]`).
+        let de = serde_json::Deserializer::from_str(trimmed).into_iter::<Vec<Value>>();
+        for page in de {
+            let arr = page.map_err(|e| format!("Failed to parse paginated PR files JSON: {e}"))?;
+            files.extend(arr);
+        }
+    }
+
+    let mut chunks = Vec::new();
+    for file in files {
+        let Some(filename) = file.get("filename").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(patch) = file
+            .get("patch")
+            .and_then(|v| v.as_str())
+            .filter(|p| !p.trim().is_empty())
+        else {
+            continue;
+        };
+        let prev = file
+            .get("previous_filename")
+            .and_then(|v| v.as_str())
+            .unwrap_or(filename);
+        let status = file
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("modified");
+
+        let (a_header, b_header) = match status {
+            "added" => ("/dev/null".to_string(), format!("b/{filename}")),
+            "removed" => (format!("a/{prev}"), "/dev/null".to_string()),
+            _ => (format!("a/{prev}"), format!("b/{filename}")),
+        };
+
+        let mut block = format!("diff --git a/{prev} b/{filename}\n--- {a_header}\n+++ {b_header}\n{patch}");
+        if !block.ends_with('\n') {
+            block.push('\n');
+        }
+        chunks.push(block);
+    }
+
+    if chunks.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(chunks.join("")))
+    }
+}
+
+fn fetch_paginated_pr_files_diff(
+    repo: &str,
+    pull_request_number: u64,
+) -> Result<Option<String>, String> {
+    let endpoint = format!("repos/{repo}/pulls/{pull_request_number}/files?per_page=100");
+    let res = run_command(
+        "gh",
+        &["api", "--paginate", &endpoint],
+        None,
+        GH_ENV,
+        Duration::from_secs(45),
+    )?;
+    if !res.is_success() {
+        return Err(first_non_empty(&res.stderr, &res.stdout));
+    }
+    build_unified_diff_from_pr_files_json(&res.stdout)
 }
 
 pub fn get_pull_request_details(
@@ -801,6 +1073,7 @@ pub fn get_pull_request_details(
         review_threads,
         files,
         diff: String::new(),
+        diff_error: None,
     })
 }
 
@@ -1044,6 +1317,28 @@ pub fn publish_finding(
     if details.head_sha.trim().is_empty() {
         return Err("Missing PR head SHA; refresh PR details and try again.".to_string());
     }
+
+    let latest = get_pull_request_details(&details.repo, details.pull_request_number)?;
+    if !latest.head_sha.trim().is_empty() && latest.head_sha != details.head_sha {
+        return Err(format!(
+            "PR has moved to commit {} (reviewed {}). Refresh and regenerate before publishing.",
+            latest.short_head_sha(),
+            details.short_head_sha()
+        ));
+    }
+
+    if !latest.files.is_empty()
+        && !latest
+            .files
+            .iter()
+            .any(|f| crate::state::paths_match(&f.path, &finding.file_path))
+    {
+        return Err(format!(
+            "Cannot publish comment: `{}` is not in this PR's changed files.",
+            finding.file_path
+        ));
+    }
+
     let formatted = match custom_body {
         Some(text) if !text.trim().is_empty() => {
             let mut copy = finding.clone();
@@ -1053,10 +1348,28 @@ pub fn publish_finding(
         _ => format_finding_comment_body(finding),
     };
 
+    if let Some(target_line) = finding.target_line().or(finding.line_start) {
+        let candidate_key =
+            crate::policy::get_review_comment_key(&finding.file_path, target_line, &formatted);
+        for thread in &latest.review_threads {
+            if let (Some(path), Some(line)) = (thread.path.as_deref(), thread.line) {
+                for c in &thread.comments {
+                    if crate::policy::get_review_comment_key(path, line, &c.body) == candidate_key {
+                        return Ok(ReviewFindingPublication {
+                            state: "published".to_string(),
+                            published_at: c.created_at.clone().or_else(|| Some(now_iso_timestamp())),
+                            comment_url: c.url.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     let comment_url = publish_inline_comment(
         &details.repo,
         details.pull_request_number,
-        &details.head_sha,
+        &latest.head_sha,
         &finding.file_path,
         finding.line_start,
         finding.line_end,
@@ -1070,13 +1383,29 @@ pub fn publish_finding(
     })
 }
 
+pub struct SubmitReviewOutcome {
+    pub newly_published: Vec<(String, ReviewFindingPublication)>,
+    pub refreshed_details: Option<GitHubPullRequestDetails>,
+}
+
 pub fn submit_review(
     details: &GitHubPullRequestDetails,
     event: ReviewSubmitEvent,
     body: Option<&str>,
     findings: &[ReviewFinding],
-) -> Result<Vec<(String, ReviewFindingPublication)>, String> {
+) -> Result<SubmitReviewOutcome, String> {
     let clean_body = body.map(sanitize_review_text).unwrap_or_default();
+    let latest = get_pull_request_details(&details.repo, details.pull_request_number)?;
+    if !details.head_sha.trim().is_empty()
+        && !latest.head_sha.trim().is_empty()
+        && latest.head_sha != details.head_sha
+    {
+        return Err(format!(
+            "PR has new commits ({} -> {}). Refresh and regenerate the AI review before submitting.",
+            details.short_head_sha(),
+            latest.short_head_sha()
+        ));
+    }
 
     match event {
         ReviewSubmitEvent::Approve => {
@@ -1097,11 +1426,21 @@ pub fn submit_review(
             if !res.is_success() {
                 return Err(first_non_empty(&res.stderr, &res.stdout));
             }
-            Ok(Vec::new())
+            let refreshed = get_pull_request_details(&details.repo, details.pull_request_number)
+                .ok()
+                .map(|mut d| {
+                    d.diff = details.diff.clone();
+                    d.diff_error = details.diff_error.clone();
+                    d
+                });
+            Ok(SubmitReviewOutcome {
+                newly_published: Vec::new(),
+                refreshed_details: refreshed,
+            })
         }
         ReviewSubmitEvent::RequestChanges => {
             let mut existing_keys: HashSet<String> =
-                build_thread_comment_keys(&details.review_threads);
+                build_thread_comment_keys(&latest.review_threads);
 
             #[derive(Serialize)]
             struct ReviewDraftComment {
@@ -1134,10 +1473,18 @@ pub fn submit_review(
                 if !is_publishable_finding(f) || f.is_published() {
                     continue;
                 }
-                if let Some(key) = build_finding_comment_key(f) {
-                    if !existing_keys.insert(key) {
-                        continue;
-                    }
+                if !latest.files.is_empty()
+                    && !latest
+                        .files
+                        .iter()
+                        .any(|cf| crate::state::paths_match(&cf.path, &f.file_path))
+                {
+                    continue;
+                }
+                if let Some(key) = build_finding_comment_key(f)
+                    && !existing_keys.insert(key)
+                {
+                    continue;
                 }
                 let Some(start) = f.line_start else {
                     continue;
@@ -1190,10 +1537,10 @@ pub fn submit_review(
                 } else {
                     Some(&clean_body)
                 },
-                commit_id: if details.head_sha.is_empty() {
+                commit_id: if latest.head_sha.is_empty() {
                     None
                 } else {
-                    Some(&details.head_sha)
+                    Some(&latest.head_sha)
                 },
                 comments,
             };
@@ -1215,7 +1562,17 @@ pub fn submit_review(
                 return Err(first_non_empty(&res.stderr, &res.stdout));
             }
 
-            Ok(newly_published)
+            let refreshed = get_pull_request_details(&details.repo, details.pull_request_number)
+                .ok()
+                .map(|mut d| {
+                    d.diff = details.diff.clone();
+                    d.diff_error = details.diff_error.clone();
+                    d
+                });
+            Ok(SubmitReviewOutcome {
+                newly_published,
+                refreshed_details: refreshed,
+            })
         }
     }
 }
@@ -1248,17 +1605,39 @@ mod tests {
                 number: 42
             })
         );
+        assert_eq!(
+            parse_pull_request_query("anomalyco/rune 99"),
+            Some(ParsedPrRef {
+                repo: "anomalyco/rune".into(),
+                number: 99
+            })
+        );
         assert_eq!(parse_pull_request_query("fix login bug"), None);
     }
 
     #[test]
     fn rewrites_relative_asset_urls_in_markdown() {
-        let md = "Screenshot:\n![preview](./docs/screenshot.png)\nExternal:\n![logo](https://example.com/a.png)";
+        let md = "Screenshot:\n![preview](./docs/screenshot.png)\n<img width=\"400\" src=\"/user-attachments/assets/abc-123\" alt=\"shot\">\nExternal:\n![logo](https://example.com/a.png)";
         let out = rewrite_github_asset_urls(md, "anomalyco/rune", "main");
         assert!(out.contains(
             "![preview](https://raw.githubusercontent.com/anomalyco/rune/main/docs/screenshot.png)"
         ));
+        assert!(out.contains("![shot](https://github.com/user-attachments/assets/abc-123)"));
         assert!(out.contains("![logo](https://example.com/a.png)"));
+        let urls = extract_markdown_image_urls(&out);
+        assert_eq!(urls.len(), 3);
+    }
+
+    #[test]
+    fn builds_unified_diff_from_paginated_pr_files() {
+        let raw = r#"[
+          {"filename":"src/a.rs","status":"modified","patch":"@@ -1,2 +1,2 @@\n-old\n+new"}
+        ][
+          {"filename":"src/b.rs","status":"added","patch":"@@ -0,0 +1 @@\n+hello"}
+        ]"#;
+        let diff = build_unified_diff_from_pr_files_json(raw).unwrap().unwrap();
+        assert!(diff.contains("diff --git a/src/a.rs b/src/a.rs"));
+        assert!(diff.contains("diff --git a/src/b.rs b/src/b.rs\n--- /dev/null\n+++ b/src/b.rs"));
     }
 
     #[test]

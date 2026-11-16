@@ -1,19 +1,23 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 
-use rune::{TextEdit, Tx, Waker};
+use rune::{Image, ImageCache, TextEdit, Tx, Waker};
 use rune_kit::diff::{self, Annotation, DiffMode, DiffState, FileDiff, LineRange, LineRef, Side};
 use rune_kit::shell::PaneState;
 use rune_kit::{FileNode, FileTree, TreeModel};
 
 use crate::agent::{
-    default_model_for_agent, generate_review_streaming, list_agent_availability,
+    default_model_for_agent, generate_review_streaming_cancellable, list_agent_availability,
     list_available_models,
 };
 use crate::github::{
-    check_auth_status, get_pull_request_for_review, list_review_requests, publish_finding,
-    publish_inline_comment, search_pull_requests, start_github_login, submit_review,
+    check_auth_status, extract_markdown_image_urls, fetch_github_asset_bytes,
+    get_pull_request_for_review, list_review_requests, publish_finding, publish_inline_comment,
+    search_pull_requests, start_github_login_streaming, submit_review, SubmitReviewOutcome,
 };
 use crate::model::{
     AgentAvailability, AppSettings, CacheStats, ChangedFile, CodeAgent,
@@ -112,6 +116,7 @@ pub enum ActiveModal {
         event: ReviewSubmitEvent,
     },
     ConfirmClearCache,
+    ConfirmDiscardSettings,
     InstructionEditor {
         index: Option<usize>,
     },
@@ -150,6 +155,7 @@ pub enum BackgroundMsg {
         cache_stats: CacheStats,
     },
     AuthChecked(GitHubAuthState),
+    AuthLoginLine(String),
     AgentStatusRefreshed {
         agents: Vec<AgentAvailability>,
         models: ModelListResult,
@@ -170,11 +176,13 @@ pub enum BackgroundMsg {
         saved_review: Option<GeneratedReview>,
     },
     ReviewProgress {
+        gen_id: u64,
         key: String,
         entry: TranscriptEntry,
         raw_len: usize,
     },
     ReviewFinished {
+        gen_id: u64,
         key: String,
         result: Result<GeneratedReview, String>,
     },
@@ -193,7 +201,11 @@ pub enum BackgroundMsg {
     ReviewSubmitted {
         key: String,
         event: ReviewSubmitEvent,
-        result: Result<Vec<(String, ReviewFindingPublication)>, String>,
+        result: Result<SubmitReviewOutcome, String>,
+    },
+    ImageLoaded {
+        url: String,
+        result: Result<Vec<u8>, String>,
     },
     ReviewExported(Result<PathBuf, String>),
     CacheCleared(Result<CacheStats, String>),
@@ -214,7 +226,10 @@ pub struct AppState {
     pub settings_model_edit: TextEdit,
     pub instruction_name_edit: TextEdit,
     pub instruction_body_edit: TextEdit,
+    pub selected_instruction_id: Option<String>,
+    pub instruction_select_open: bool,
     pub onboarding_step: usize,
+    pub login_output: Vec<String>,
 
     // Auth & Agent state
     pub auth: GitHubAuthState,
@@ -228,6 +243,7 @@ pub struct AppState {
     pub inbox_prs: Vec<GitHubPullRequestSummary>,
     pub search_results: Option<Vec<GitHubPullRequestSummary>>,
     pub inbox_loading: bool,
+    pub inbox_error: Option<String>,
     pub search_loading: bool,
     pub inbox_filter: InboxFilter,
     pub search_mode: SearchMode,
@@ -240,14 +256,21 @@ pub struct AppState {
     pub active_pr: Option<GitHubPullRequestDetails>,
     pub diff: DiffState,
     pub file_tree: TreeModel<FileNode<FileMeta>>,
+    pub image_cache: Option<ImageCache>,
+    pub loaded_images: HashMap<String, Image>,
+    pub loading_image_urls: HashSet<String>,
 
     // AI Review & Streaming
     pub active_review: Option<GeneratedReview>,
     pub review_generating_key: Option<String>,
+    pub review_generation_id: u64,
+    pub review_cancel_flag: Option<Arc<AtomicBool>>,
+    pub review_generation_error: Option<String>,
     pub review_transcript: Vec<TranscriptEntry>,
     pub review_stream_bytes: usize,
     pub finding_filter: FindingFilter,
     pub review_body_edit: TextEdit,
+    pub review_finding_edit: Option<(String, TextEdit)>,
     pub publishing_finding_ids: Vec<String>,
     pub submitting_review: bool,
 
@@ -290,8 +313,9 @@ impl Default for AppState {
         );
         let settings_model_edit =
             TextEdit::new(settings.model.clone().unwrap_or_default());
+        let selected_instruction_id = settings.custom_instructions.first().map(|i| i.id.clone());
 
-        let mut s = Self {
+        Self {
             screen,
             sidebar: PaneState::new(280.0).range(220.0, 400.0),
             inspector: PaneState::new(280.0).range(220.0, 420.0),
@@ -304,7 +328,10 @@ impl Default for AppState {
             settings_model_edit,
             instruction_name_edit: TextEdit::new(""),
             instruction_body_edit: TextEdit::new(""),
+            selected_instruction_id,
+            instruction_select_open: false,
             onboarding_step: 0,
+            login_output: Vec::new(),
 
             auth: GitHubAuthState {
                 cli_installed: true,
@@ -321,6 +348,7 @@ impl Default for AppState {
             inbox_prs: Vec::new(),
             search_results: None,
             inbox_loading: true,
+            inbox_error: None,
             search_loading: false,
             inbox_filter: InboxFilter::All,
             search_mode: SearchMode::Smart,
@@ -332,13 +360,20 @@ impl Default for AppState {
             active_pr: None,
             diff: DiffState::default(),
             file_tree: FileTree::new().build(std::iter::empty::<(&str, FileMeta)>()),
+            image_cache: None,
+            loaded_images: HashMap::new(),
+            loading_image_urls: HashSet::new(),
 
             active_review: None,
             review_generating_key: None,
+            review_generation_id: 0,
+            review_cancel_flag: None,
+            review_generation_error: None,
             review_transcript: Vec::new(),
             review_stream_bytes: 0,
             finding_filter: FindingFilter::All,
             review_body_edit: TextEdit::new(""),
+            review_finding_edit: None,
             publishing_finding_ids: Vec::new(),
             submitting_review: false,
 
@@ -349,7 +384,7 @@ impl Default for AppState {
             modal: ActiveModal::None,
             toasts: Vec::new(),
             next_toast_id: 1,
-            cache_stats: CacheStats::default(),
+            cache_stats: load_cache_stats(),
             error_log: Vec::new(),
             next_error_id: 1,
 
@@ -357,18 +392,7 @@ impl Default for AppState {
             bg_rx,
             waker: None,
             is_headless_scene: false,
-        };
-
-        // Populate rich default demo data so the workspace is immediately inspectable
-        // even before live GitHub CLI responses arrive or when running headless snapshots.
-        s.load_demo_scene("changes");
-        // Restore user screen preference if not overridden by --scene
-        if !s.settings.onboarding_complete {
-            s.screen = Screen::Onboarding;
-        } else {
-            s.screen = Screen::Workspace;
         }
-        s
     }
 }
 
@@ -454,6 +478,7 @@ impl AppState {
 
     pub fn refresh_inbox(&mut self) {
         self.inbox_loading = true;
+        self.inbox_error = None;
         self.search_results = None;
         self.spawn_bg(|tx, waker| {
             let res = list_review_requests();
@@ -487,6 +512,8 @@ impl AppState {
         self.pr_loading = true;
         self.pr_error = None;
         self.inline_composer = None;
+        self.review_finding_edit = None;
+        self.review_generation_error = None;
 
         let repo_owned = repo.to_string();
         self.spawn_bg(move |tx, waker| {
@@ -527,12 +554,18 @@ impl AppState {
             return;
         }
         let key = details.pr_key();
+        self.review_generation_id += 1;
+        let gen_id = self.review_generation_id;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        self.review_cancel_flag = Some(cancel_flag.clone());
         self.review_generating_key = Some(key.clone());
+        self.review_generation_error = None;
         self.review_transcript.clear();
         self.review_stream_bytes = 0;
         self.activity_drawer_open = true;
 
         let settings = self.settings.clone();
+        let selected_instruction_id = self.selected_instruction_id.clone();
         self.push_toast(
             Tone::Info,
             format!("Starting AI review with {}", settings.code_agent.label()),
@@ -545,43 +578,73 @@ impl AppState {
             let progress_waker = waker.clone();
             let progress_key = key.clone();
 
-            let result = generate_review_streaming(&details, &settings, move |entry, raw| {
-                let _ = progress_tx.send(BackgroundMsg::ReviewProgress {
-                    key: progress_key.clone(),
-                    entry,
-                    raw_len: raw.len(),
-                });
-                if let Some(w) = &progress_waker {
-                    w();
-                }
-            });
+            let result = generate_review_streaming_cancellable(
+                &details,
+                &settings,
+                selected_instruction_id.as_deref(),
+                Some(&cancel_flag),
+                move |entry, raw| {
+                    let _ = progress_tx.send(BackgroundMsg::ReviewProgress {
+                        gen_id,
+                        key: progress_key.clone(),
+                        entry,
+                        raw_len: raw.len(),
+                    });
+                    if let Some(w) = &progress_waker {
+                        w();
+                    }
+                },
+            );
 
-            let _ = bg_tx.send(BackgroundMsg::ReviewFinished { key, result });
+            let _ = bg_tx.send(BackgroundMsg::ReviewFinished { gen_id, key, result });
             if let Some(w) = waker {
                 w();
             }
         });
     }
 
+    pub fn cancel_generate_review(&mut self, tx: &mut Tx) {
+        if let Some(flag) = self.review_cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if self.review_generating_key.take().is_some() {
+            self.review_generation_id += 1;
+            self.review_transcript.push(TranscriptEntry {
+                kind: TranscriptKind::Status,
+                text: "Review generation cancelled by user.".to_string(),
+            });
+            self.push_toast(Tone::Info, "AI review cancelled", None, tx);
+        }
+    }
+
     pub fn trigger_publish_finding(&mut self, finding_id: &str, custom_body: Option<String>) {
         let Some(details) = self.active_pr.clone() else {
             return;
         };
-        let Some(review) = &self.active_review else {
-            return;
-        };
-        let Some(finding) = review.findings.iter().find(|f| f.id == finding_id).cloned() else {
-            return;
-        };
-        if self.publishing_finding_ids.contains(&finding.id) {
+        if self.publishing_finding_ids.iter().any(|id| id == finding_id) {
             return;
         }
+        let custom_trimmed = custom_body
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let Some(review) = &mut self.active_review else {
+            return;
+        };
+        let Some(finding_mut) = review.findings.iter_mut().find(|f| f.id == finding_id) else {
+            return;
+        };
+        if let Some(trimmed) = &custom_trimmed {
+            finding_mut.suggested_comment_body = Some(trimmed.clone());
+        }
+        let finding = finding_mut.clone();
         self.publishing_finding_ids.push(finding.id.clone());
         let key = details.pr_key();
         let f_id = finding.id.clone();
 
         self.spawn_bg(move |tx, waker| {
-            let result = publish_finding(&details, &finding, custom_body.as_deref());
+            let result = publish_finding(&details, &finding, custom_trimmed.as_deref());
             let _ = tx.send(BackgroundMsg::FindingPublished {
                 key,
                 finding_id: f_id,
@@ -706,16 +769,23 @@ impl AppState {
 
                     match prs {
                         Ok(list) => {
-                            if !list.is_empty() {
-                                self.inbox_prs = list;
-                                if self.active_pr.is_none() {
-                                    let first = self.inbox_prs[0].clone();
-                                    self.select_pull_request(&first.repo, first.number, false);
-                                }
+                            self.inbox_error = None;
+                            self.inbox_prs = list;
+                            if self.active_pr.is_none() && !self.inbox_prs.is_empty() {
+                                let first = self.inbox_prs[0].clone();
+                                self.select_pull_request(&first.repo, first.number, false);
                             }
                         }
                         Err(err) => {
+                            self.inbox_prs.clear();
+                            self.inbox_error = Some(err.clone());
                             self.log_error("Inbox fetch", &err);
+                            self.push_toast(
+                                Tone::Error,
+                                "Failed to load PR inbox",
+                                Some(err),
+                                tx,
+                            );
                         }
                     }
                 }
@@ -724,7 +794,17 @@ impl AppState {
                     let became_authed = auth.authenticated && !self.auth.authenticated;
                     self.auth = auth;
                     if became_authed {
+                        self.login_output.clear();
                         self.refresh_inbox();
+                    }
+                }
+                BackgroundMsg::AuthLoginLine(line) => {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        self.login_output.push(trimmed.to_string());
+                        if self.login_output.len() > 30 {
+                            self.login_output.remove(0);
+                        }
                     }
                 }
                 BackgroundMsg::AgentStatusRefreshed { agents, models } => {
@@ -744,9 +824,11 @@ impl AppState {
                     self.inbox_loading = false;
                     match res {
                         Ok(list) => {
+                            self.inbox_error = None;
                             self.inbox_prs = list;
                         }
                         Err(err) => {
+                            self.inbox_error = Some(err.clone());
                             self.log_error("Refresh inbox", &err);
                             self.push_toast(
                                 Tone::Error,
@@ -799,21 +881,33 @@ impl AppState {
                     }
                 }
                 BackgroundMsg::ReviewProgress {
+                    gen_id,
                     key,
                     entry,
                     raw_len,
                 } => {
-                    if self.review_generating_key.as_deref() == Some(&key) {
+                    if self.review_generation_id == gen_id
+                        && self.review_generating_key.as_deref() == Some(&key)
+                    {
                         self.review_transcript.push(entry);
                         self.review_stream_bytes = raw_len;
                     }
                 }
-                BackgroundMsg::ReviewFinished { key, result } => {
+                BackgroundMsg::ReviewFinished {
+                    gen_id,
+                    key,
+                    result,
+                } => {
+                    if self.review_generation_id != gen_id {
+                        continue;
+                    }
                     if self.review_generating_key.as_deref() == Some(&key) {
                         self.review_generating_key = None;
                     }
+                    self.review_cancel_flag = None;
                     match result {
                         Ok(review) => {
+                            self.review_generation_error = None;
                             let findings_len = review.findings.len();
                             self.set_active_review(Some(review));
                             self.cache_stats = load_cache_stats();
@@ -825,6 +919,7 @@ impl AppState {
                             );
                         }
                         Err(err) => {
+                            self.review_generation_error = Some(err.clone());
                             self.log_error(format!("Generate review for {key}"), &err);
                             self.push_toast(
                                 Tone::Error,
@@ -843,29 +938,24 @@ impl AppState {
                     self.publishing_finding_ids.retain(|id| id != &finding_id);
                     match result {
                         Ok(pub_state) => {
-                            if let Some(review) = &mut self.active_review {
-                                if let Some(f) =
+                            if let Some(review) = &mut self.active_review
+                                && let Some(f) =
                                     review.findings.iter_mut().find(|f| f.id == finding_id)
-                                {
-                                    f.publication = Some(pub_state);
-                                }
-                                if let Some(details) = &self.active_pr {
-                                    if details.pr_key() == key && !details.head_sha.is_empty() {
-                                        let store = ReviewStore::default();
-                                        let _ = store.save_generated_review(
-                                            &details.repo,
-                                            details.pull_request_number,
-                                            &details.head_sha,
-                                            review,
-                                        );
-                                    }
-                                }
+                            {
+                                f.publication = Some(pub_state);
                             }
+                            self.save_active_review_for_key(&key);
                             if matches!(
                                 &self.inline_composer,
                                 Some(InlineComposerTarget::EditFinding { finding_id: id }) if id == &finding_id
                             ) {
                                 self.inline_composer = None;
+                            }
+                            if matches!(
+                                &self.review_finding_edit,
+                                Some((id, _)) if id == &finding_id
+                            ) {
+                                self.review_finding_edit = None;
                             }
                             self.rebuild_diff_annotations();
                             self.push_toast(
@@ -896,26 +986,26 @@ impl AppState {
                     self.inline_submitting = false;
                     match result {
                         Ok(comment_url) => {
-                            if let Some(details) = &mut self.active_pr {
-                                if details.pr_key() == key {
-                                    details.review_threads.push(GitHubPullRequestReviewThread {
-                                        id: format!("local-thread-{}", details.review_threads.len() + 1),
-                                        path: Some(file_path),
-                                        line: Some(line),
-                                        is_resolved: false,
-                                        is_outdated: false,
-                                        comments: vec![GitHubThreadComment {
-                                            author: self
-                                                .auth
-                                                .username
-                                                .clone()
-                                                .unwrap_or_else(|| "you".into()),
-                                            body,
-                                            created_at: Some(now_iso_timestamp()),
-                                            url: comment_url,
-                                        }],
-                                    });
-                                }
+                            if let Some(details) = &mut self.active_pr
+                                && details.pr_key() == key
+                            {
+                                details.review_threads.push(GitHubPullRequestReviewThread {
+                                    id: format!("local-thread-{}", details.review_threads.len() + 1),
+                                    path: Some(file_path),
+                                    line: Some(line),
+                                    is_resolved: false,
+                                    is_outdated: false,
+                                    comments: vec![GitHubThreadComment {
+                                        author: self
+                                            .auth
+                                            .username
+                                            .clone()
+                                            .unwrap_or_else(|| "you".into()),
+                                        body,
+                                        created_at: Some(now_iso_timestamp()),
+                                        url: comment_url,
+                                    }],
+                                });
                             }
                             self.inline_composer = None;
                             self.inline_comment_edit = TextEdit::new("");
@@ -942,27 +1032,34 @@ impl AppState {
                 BackgroundMsg::ReviewSubmitted { key, event, result } => {
                     self.submitting_review = false;
                     match result {
-                        Ok(newly_published) => {
+                        Ok(outcome) => {
                             if let Some(review) = &mut self.active_review {
-                                for (f_id, pub_info) in newly_published {
+                                for (f_id, pub_info) in outcome.newly_published {
                                     if let Some(f) =
                                         review.findings.iter_mut().find(|f| f.id == f_id)
                                     {
                                         f.publication = Some(pub_info);
                                     }
                                 }
-                                if let Some(details) = &self.active_pr {
-                                    if details.pr_key() == key && !details.head_sha.is_empty() {
-                                        let store = ReviewStore::default();
-                                        let _ = store.save_generated_review(
-                                            &details.repo,
-                                            details.pull_request_number,
-                                            &details.head_sha,
-                                            review,
-                                        );
+                            }
+                            if let Some(mut refreshed) = outcome.refreshed_details {
+                                if let Some(review) = &mut self.active_review {
+                                    review.findings = reconcile_published_findings(
+                                        &review.findings,
+                                        &refreshed.review_threads,
+                                    );
+                                }
+                                let current_review = self.active_review.clone();
+                                if refreshed.pr_key() == key {
+                                    if refreshed.diff.is_empty()
+                                        && let Some(prev) = &self.active_pr
+                                    {
+                                        refreshed.diff = prev.diff.clone();
                                     }
+                                    self.apply_loaded_pr(refreshed, current_review);
                                 }
                             }
+                            self.save_active_review_for_key(&key);
                             self.rebuild_diff_annotations();
                             self.push_toast(
                                 Tone::Success,
@@ -980,6 +1077,15 @@ impl AppState {
                                 tx,
                             );
                         }
+                    }
+                }
+                BackgroundMsg::ImageLoaded { url, result } => {
+                    self.loading_image_urls.remove(&url);
+                    if let Ok(bytes) = result
+                        && let Some(cache) = &self.image_cache
+                    {
+                        let img = cache.load(bytes);
+                        self.loaded_images.insert(url, img);
                     }
                 }
                 BackgroundMsg::ReviewExported(res) => {
@@ -1025,6 +1131,7 @@ impl AppState {
         details: GitHubPullRequestDetails,
         saved_review: Option<GeneratedReview>,
     ) {
+        self.request_pr_images(&details.body);
         let parsed_files = diff::parse(&details.diff);
         let current_mode = self.diff.mode();
         let current_wrap = self.diff.wrap();
@@ -1043,9 +1150,167 @@ impl AppState {
         } else {
             self.review_body_edit = TextEdit::new("");
         }
+        self.review_finding_edit = None;
         self.active_review = review;
         self.rebuild_file_tree();
         self.rebuild_diff_annotations();
+    }
+
+    pub fn request_pr_images(&mut self, markdown: &str) {
+        if self.image_cache.is_none() || self.is_headless_scene {
+            return;
+        }
+        for url in extract_markdown_image_urls(markdown).into_iter().take(16) {
+            if self.loaded_images.contains_key(&url)
+                || !self.loading_image_urls.insert(url.clone())
+            {
+                continue;
+            }
+            self.spawn_bg(move |tx, waker| {
+                let result = fetch_github_asset_bytes(&url);
+                let _ = tx.send(BackgroundMsg::ImageLoaded { url, result });
+                if let Some(w) = waker {
+                    w();
+                }
+            });
+        }
+    }
+
+    pub fn save_active_review_for_key(&self, pr_key: &str) {
+        if self.is_headless_scene {
+            return;
+        }
+        let Some(review) = &self.active_review else {
+            return;
+        };
+        let Some((repo, num_str)) = pr_key.rsplit_once('#') else {
+            return;
+        };
+        let Ok(number) = num_str.parse::<u64>() else {
+            return;
+        };
+        let head_sha = if !review.reviewed_head_sha.is_empty() {
+            review.reviewed_head_sha.as_str()
+        } else if let Some(pr) = &self.active_pr {
+            pr.head_sha.as_str()
+        } else {
+            ""
+        };
+        let _ = ReviewStore::default().save_generated_review(repo, number, head_sha, review);
+    }
+
+    pub fn discard_finding_by_id(&mut self, finding_id: &str) -> bool {
+        let Some(review) = &mut self.active_review else {
+            return false;
+        };
+        let before = review.findings.len();
+        review.findings.retain(|f| f.id != finding_id);
+        if review.findings.len() == before {
+            return false;
+        }
+        if matches!(
+            &self.inline_composer,
+            Some(InlineComposerTarget::EditFinding { finding_id: id }) if id == finding_id
+        ) {
+            self.inline_composer = None;
+        }
+        if matches!(
+            &self.review_finding_edit,
+            Some((id, _)) if id == finding_id
+        ) {
+            self.review_finding_edit = None;
+        }
+        if let Some(key) = self.active_pr.as_ref().map(|pr| pr.pr_key()) {
+            self.save_active_review_for_key(&key);
+        }
+        self.rebuild_file_tree();
+        self.rebuild_diff_annotations();
+        true
+    }
+
+    pub fn discard_finding(&mut self, finding_id: &str, tx: &mut Tx) {
+        if self.discard_finding_by_id(finding_id) {
+            self.push_toast(Tone::Info, "Finding discarded", None, tx);
+        }
+    }
+
+    pub fn save_finding_comment_by_id(
+        &mut self,
+        finding_id: &str,
+        body: String,
+    ) -> Result<(), &'static str> {
+        let trimmed = body.trim().to_string();
+        if trimmed.is_empty() {
+            return Err("Comment body cannot be empty");
+        }
+        let Some(review) = &mut self.active_review else {
+            return Err("No active review");
+        };
+        let Some(finding) = review.findings.iter_mut().find(|f| f.id == finding_id) else {
+            return Err("Finding not found");
+        };
+        finding.suggested_comment_body = Some(trimmed);
+        if matches!(
+            &self.inline_composer,
+            Some(InlineComposerTarget::EditFinding { finding_id: id }) if id == finding_id
+        ) {
+            self.inline_composer = None;
+        }
+        if matches!(
+            &self.review_finding_edit,
+            Some((id, _)) if id == finding_id
+        ) {
+            self.review_finding_edit = None;
+        }
+        if let Some(key) = self.active_pr.as_ref().map(|pr| pr.pr_key()) {
+            self.save_active_review_for_key(&key);
+        }
+        Ok(())
+    }
+
+    pub fn save_finding_comment(&mut self, finding_id: &str, body: String, tx: &mut Tx) {
+        match self.save_finding_comment_by_id(finding_id, body) {
+            Ok(()) => self.push_toast(Tone::Success, "Draft comment saved", None, tx),
+            Err(err) => self.push_toast(Tone::Warning, "Cannot save comment", Some(err.into()), tx),
+        }
+    }
+
+    pub fn select_instruction(&mut self, id: String) {
+        if self.settings.custom_instructions.iter().any(|i| i.id == id) {
+            self.selected_instruction_id = Some(id);
+        }
+        self.instruction_select_open = false;
+    }
+
+    pub fn sync_selected_instruction(&mut self) {
+        let valid = self
+            .selected_instruction_id
+            .as_deref()
+            .is_some_and(|id| self.settings.custom_instructions.iter().any(|i| i.id == id));
+        if !valid {
+            self.selected_instruction_id =
+                self.settings.custom_instructions.first().map(|i| i.id.clone());
+        }
+    }
+
+    pub fn is_settings_dirty(&self) -> bool {
+        let edited = self.settings_export_dir_edit.text.trim();
+        let saved = self
+            .settings
+            .review_export_directory
+            .as_deref()
+            .unwrap_or("")
+            .trim();
+        edited != saved
+    }
+
+    pub fn discard_settings_edits(&mut self) {
+        let saved = self
+            .settings
+            .review_export_directory
+            .clone()
+            .unwrap_or_default();
+        self.settings_export_dir_edit = TextEdit::new(saved);
     }
 
     pub fn rebuild_file_tree(&mut self) {
@@ -1132,10 +1397,10 @@ impl AppState {
         }
 
         // 3. Active inline comment composer
-        if let Some(InlineComposerTarget::NewComment { file_idx, range }) = &self.inline_composer {
-            if *file_idx < files.len() {
-                annotations.push(Annotation::new(*file_idx, range.end, "composer"));
-            }
+        if let Some(InlineComposerTarget::NewComment { file_idx, range }) = &self.inline_composer
+            && *file_idx < files.len()
+        {
+            annotations.push(Annotation::new(*file_idx, range.end, "composer"));
         }
 
         self.diff.set_annotations(annotations);
@@ -1170,6 +1435,8 @@ impl AppState {
         match save_app_settings(&self.settings) {
             Ok(saved) => {
                 self.settings = saved;
+                self.discard_settings_edits();
+                self.sync_selected_instruction();
                 self.push_toast(Tone::Success, "Settings saved", None, tx);
             }
             Err(err) => {
@@ -1234,10 +1501,23 @@ impl AppState {
     }
 
     pub fn trigger_github_login(&mut self) {
+        if self.auth_loading {
+            return;
+        }
         self.auth_loading = true;
+        self.auth.error = None;
+        self.login_output.clear();
         self.spawn_bg(|tx, waker| {
-            let auth = start_github_login().unwrap_or_else(|err| GitHubAuthState {
-                cli_installed: true,
+            let line_tx = tx.clone();
+            let line_waker = waker.clone();
+            let auth = start_github_login_streaming(None, move |line| {
+                let _ = line_tx.send(BackgroundMsg::AuthLoginLine(line.to_string()));
+                if let Some(w) = &line_waker {
+                    w();
+                }
+            })
+            .unwrap_or_else(|err| GitHubAuthState {
+                cli_installed: !err.to_lowercase().contains("not found"),
                 authenticated: false,
                 username: None,
                 error: Some(err),
@@ -1286,6 +1566,15 @@ impl AppState {
         self.is_headless_scene = true;
         self.auth_loading = false;
         self.inbox_loading = false;
+        self.inbox_error = None;
+        self.pr_loading = false;
+        self.pr_error = None;
+        self.review_generation_error = None;
+        self.review_cancel_flag = None;
+        self.review_finding_edit = None;
+        self.instruction_select_open = false;
+        self.login_output.clear();
+        self.sync_selected_instruction();
         self.auth = GitHubAuthState {
             cli_installed: true,
             authenticated: true,
@@ -1517,6 +1806,7 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
                 },
             ],
             diff: demo_diff.into(),
+            diff_error: None,
         };
 
         let review = GeneratedReview {
@@ -1714,4 +2004,132 @@ pub fn resolve_diff_line(file_diff: &FileDiff, target_line: u32) -> Option<LineR
         return Some(LineRef::new(Side::New, best_n));
     }
     first_available
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_finding(id: &str, body: &str) -> ReviewFinding {
+        ReviewFinding {
+            id: id.into(),
+            severity: ReviewSeverity::Medium,
+            confidence: 0.9,
+            title: "Test finding".into(),
+            file_path: "src/lib.rs".into(),
+            line_start: Some(12),
+            line_end: Some(12),
+            code_snippet: None,
+            body: "Detailed body".into(),
+            suggested_comment_body: Some(body.into()),
+            fix_suggestion: None,
+            publication: None,
+        }
+    }
+
+    #[test]
+    fn default_state_starts_clean_without_demo_pr() {
+        let state = AppState::default();
+        assert!(!state.is_headless_scene);
+        assert!(state.active_pr.is_none());
+        assert!(state.selected_pr_key.is_none());
+        assert!(state.inbox_error.is_none());
+        assert!(state.pr_error.is_none());
+    }
+
+    #[test]
+    fn discard_and_edit_finding_updates_review() {
+        let mut state = AppState::default();
+        state.is_headless_scene = true;
+        state.active_pr = Some(GitHubPullRequestDetails {
+            repo: "owner/repo".into(),
+            pull_request_number: 42,
+            title: "Test".into(),
+            author: "alice".into(),
+            url: "https://github.com/owner/repo/pull/42".into(),
+            body: String::new(),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_sha: "abc".into(),
+            head_ref_name: "feat".into(),
+            base_ref_name: "main".into(),
+            changed_files_count: 1,
+            additions: 1,
+            deletions: 0,
+            review_decision: None,
+            reviews: vec![],
+            review_requests: vec![],
+            review_threads: vec![],
+            files: vec![],
+            diff: String::new(),
+            diff_error: None,
+        });
+        state.set_active_review(Some(GeneratedReview {
+            summary: "Summary".into(),
+            publishable_body: "Body".into(),
+            verdict_recommendation: VerdictRecommendation::Comment,
+            severity: ReviewSeverity::Medium,
+            findings: vec![make_finding("f1", "Old draft"), make_finding("f2", "Keep me")],
+            inline_comments: vec![],
+            raw_output: String::new(),
+            model_label: "Pi".into(),
+            generated_at: "2026-01-01T00:00:00Z".into(),
+            reviewed_head_sha: "abc".into(),
+            diff_was_truncated: false,
+        }));
+        state.review_finding_edit = Some(("f1".into(), TextEdit::new("Edited comment")));
+        assert!(state
+            .save_finding_comment_by_id("f1", "  Updated draft  ".into())
+            .is_ok());
+        assert!(state.review_finding_edit.is_none());
+        assert_eq!(
+            state.active_review.as_ref().unwrap().findings[0]
+                .suggested_comment_body
+                .as_deref(),
+            Some("Updated draft")
+        );
+
+        assert!(state.save_finding_comment_by_id("f1", "   ".into()).is_err());
+
+        state.inline_composer = Some(InlineComposerTarget::EditFinding {
+            finding_id: "f1".into(),
+        });
+        assert!(state.discard_finding_by_id("f1"));
+        assert!(state.inline_composer.is_none());
+        let findings = &state.active_review.as_ref().unwrap().findings;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "f2");
+    }
+
+    #[test]
+    fn settings_dirty_tracks_export_dir_and_syncs_instruction() {
+        let mut state = AppState::default();
+        state.settings.review_export_directory = Some("/tmp/reviews".into());
+        state.discard_settings_edits();
+        assert!(!state.is_settings_dirty());
+
+        state.settings_export_dir_edit = TextEdit::new("/tmp/other");
+        assert!(state.is_settings_dirty());
+
+        state.discard_settings_edits();
+        assert!(!state.is_settings_dirty());
+
+        state.settings.custom_instructions = vec![
+            crate::model::CustomInstruction {
+                id: "one".into(),
+                name: "One".into(),
+                content: "Focus on tests".into(),
+            },
+            crate::model::CustomInstruction {
+                id: "two".into(),
+                name: "Two".into(),
+                content: "Focus on SQL".into(),
+            },
+        ];
+        state.selected_instruction_id = Some("missing".into());
+        state.sync_selected_instruction();
+        assert_eq!(state.selected_instruction_id.as_deref(), Some("one"));
+        state.select_instruction("two".into());
+        assert_eq!(state.selected_instruction_id.as_deref(), Some("two"));
+    }
 }

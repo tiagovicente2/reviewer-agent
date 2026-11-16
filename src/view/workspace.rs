@@ -2,12 +2,11 @@ use rune::{col, el, icon, row, text, El, Tx};
 use rune_kit::shell::{self, Toolbar};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl,
+    SegmentedControl, Select, SelectAppearance,
 };
 use rune_theme_opencode::icons;
 
 use crate::model::{TranscriptEntry, TranscriptKind};
-use crate::process::open_external_url;
 use crate::state::{AppState, WorkspaceTab};
 use crate::view::{changes, mono_small, overview, review_tab, scroll_y, severity_pill, verdict_pill};
 
@@ -50,8 +49,8 @@ pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Regular)
                     .help("Open pull request on GitHub")
-                    .on_press(move |_: &mut AppState| {
-                        let _ = open_external_url(&url);
+                    .on_press_tx(move |_: &mut AppState, tx: &mut Tx| {
+                        let _ = tx.open_url(&url);
                     })
                     .build(k)
                     .key("toolbar-open-github"),
@@ -67,6 +66,18 @@ pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
                 .on_press(|s: &mut AppState| s.trigger_export_review())
                 .build(k)
                 .key("toolbar-export-md"),
+        );
+    }
+
+    if is_generating {
+        actions = actions.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .icon(k.glyph.close)
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.cancel_generate_review(tx))
+                .build(k)
+                .key("toolbar-cancel-review"),
         );
     }
 
@@ -123,6 +134,49 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 
     let Some(pr) = &s.active_pr else {
+        if let Some(err) = &s.pr_error {
+            let mut err_card = col()
+                .key("workspace-error")
+                .w(460.0)
+                .padding(20.0)
+                .gap(10.0)
+                .radius(k.radius.lg)
+                .fill(c.layer_01)
+                .border(1.0, c.danger.border)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(icon(&icons::WARNING, 16.0).color(c.danger.fg))
+                        .child(
+                            text("Failed to load pull request")
+                                .font(k.ty.body_medium)
+                                .color(c.danger.fg),
+                        ),
+                )
+                .child(text(err.clone()).font(k.ty.small).color(c.text_base).wrap());
+
+            if let Some(key) = &s.selected_pr_key
+                && let Some((repo, num_str)) = key.rsplit_once('#')
+                && let Ok(num) = num_str.parse::<u64>()
+            {
+                let repo = repo.to_string();
+                err_card = err_card.child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::REFRESH)
+                        .on_press(move |s: &mut AppState| {
+                            s.select_pull_request(&repo, num, true);
+                        })
+                        .build(k)
+                        .key("workspace-retry-pr"),
+                );
+            }
+
+            return col().w_full().h_full().center().child(err_card);
+        }
+
         return col()
             .key("workspace-empty")
             .w_full()
@@ -266,24 +320,76 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
+                .gap(8.0)
                 .child(meta_row)
-                .child(
-                    Button::new(if s.activity_drawer_open {
-                        "Hide Agent Activity"
-                    } else if s.review_generating_key.is_some() {
-                        "Streaming Activity..."
-                    } else {
-                        "Agent Transcript"
-                    })
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .icon(&icons::TERMINAL)
-                    .on_press(|s: &mut AppState| {
-                        s.activity_drawer_open = !s.activity_drawer_open;
-                    })
-                    .build(k)
-                    .key("toggle-activity-drawer"),
-                ),
+                .child({
+                    let mut right_controls = row().gap(8.0).center_y();
+                    if s.settings.custom_instructions.len() > 1 {
+                        let option_names: Vec<String> = s
+                            .settings
+                            .custom_instructions
+                            .iter()
+                            .map(|i| i.name.clone())
+                            .collect();
+                        let current_name = s
+                            .selected_instruction_id
+                            .as_deref()
+                            .and_then(|id| {
+                                s.settings
+                                    .custom_instructions
+                                    .iter()
+                                    .find(|i| i.id == id)
+                                    .map(|i| i.name.clone())
+                            })
+                            .or_else(|| option_names.first().cloned());
+                        right_controls = right_controls.child(
+                            Select::new("instruction-select", &option_names)
+                                .appearance(SelectAppearance::Inline)
+                                .width(220.0)
+                                .current(current_name.as_deref())
+                                .open(s.instruction_select_open)
+                                .label("Reviewer instructions")
+                                .on_toggle(|s: &mut AppState| {
+                                    s.instruction_select_open = !s.instruction_select_open;
+                                })
+                                .on_close(|s: &mut AppState| {
+                                    s.instruction_select_open = false;
+                                })
+                                .on_choose(|s: &mut AppState, val: &str, _| {
+                                    if let Some(id) = s
+                                        .settings
+                                        .custom_instructions
+                                        .iter()
+                                        .find(|i| i.name == val)
+                                        .map(|i| i.id.clone())
+                                    {
+                                        s.select_instruction(id);
+                                    } else {
+                                        s.instruction_select_open = false;
+                                    }
+                                })
+                                .build(k, layer)
+                                .key("instruction-select"),
+                        );
+                    }
+                    right_controls.child(
+                        Button::new(if s.activity_drawer_open {
+                            "Hide Agent Activity"
+                        } else if s.review_generating_key.is_some() {
+                            "Streaming Activity..."
+                        } else {
+                            "Agent Transcript"
+                        })
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::TERMINAL)
+                        .on_press(|s: &mut AppState| {
+                            s.activity_drawer_open = !s.activity_drawer_open;
+                        })
+                        .build(k)
+                        .key("toggle-activity-drawer"),
+                    )
+                }),
         );
 
     let body = match s.active_tab {
@@ -298,8 +404,52 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .h_full()
         .min_h(0.0)
         .fill(c.bg_base)
-        .child(subheader)
-        .child(body.grow(1.0).min_h(0.0));
+        .child(subheader);
+
+    if let Some(err) = &s.pr_error {
+        let mut banner = row()
+            .key("workspace-pr-error-banner")
+            .w_full()
+            .px(16.0)
+            .py(8.0)
+            .gap(10.0)
+            .center_y()
+            .justify_between()
+            .fill(c.danger.bg)
+            .border_sides([0.0, 0.0, 1.0, 0.0], c.danger.border)
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(icon(&icons::WARNING, 14.0).color(c.danger.fg))
+                    .child(
+                        text(format!("Failed to refresh PR: {err}"))
+                            .font(k.ty.small)
+                            .color(c.text_base)
+                            .wrap(),
+                    ),
+            );
+        if let Some(key) = &s.selected_pr_key
+            && let Some((repo, num_str)) = key.rsplit_once('#')
+            && let Ok(num) = num_str.parse::<u64>()
+        {
+            let repo = repo.to_string();
+            banner = banner.child(
+                Button::new("Retry")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::REFRESH)
+                    .on_press(move |s: &mut AppState| s.select_pull_request(&repo, num, true))
+                    .build(k)
+                    .key("banner-retry-pr"),
+            );
+        }
+        root = root.child(banner);
+    }
+
+    root = root.child(body.grow(1.0).min_h(0.0));
 
     if s.activity_drawer_open || s.review_generating_key.is_some() {
         root = root.child(activity_drawer(s, k));
@@ -343,15 +493,29 @@ fn activity_drawer(s: &AppState, k: &Kit) -> El {
                 }))
                 .child(text(status_text).font(k.ty.small_medium).color(c.text_base)),
         )
-        .child(
-            IconButton::new(k.glyph.close)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .help("Close transcript drawer")
-                .on_press(|s: &mut AppState| s.activity_drawer_open = false)
-                .build(k)
-                .key("close-activity-drawer"),
-        );
+        .child({
+            let mut header_actions = row().gap(6.0).center_y();
+            if is_generating {
+                header_actions = header_actions.child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .icon(k.glyph.close)
+                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.cancel_generate_review(tx))
+                        .build(k)
+                        .key("drawer-cancel-review"),
+                );
+            }
+            header_actions.child(
+                IconButton::new(k.glyph.close)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Close transcript drawer")
+                    .on_press(|s: &mut AppState| s.activity_drawer_open = false)
+                    .build(k)
+                    .key("close-activity-drawer"),
+            )
+        });
 
     let mut list = col().w_full().padding(12.0).gap(6.0);
     if s.review_transcript.is_empty() {

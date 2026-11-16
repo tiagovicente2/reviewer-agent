@@ -8,8 +8,7 @@ use rune_theme_opencode::icons;
 
 use crate::model::{GitHubPullRequestReviewThread, ReviewFinding, Tone};
 use crate::policy::is_publishable_finding;
-use crate::process::{copy_to_clipboard, open_external_url};
-use crate::state::{paths_match, AppState, InlineComposerTarget};
+use crate::state::{paths_match, AppState, InlineComposerTarget, WorkspaceTab};
 use crate::view::{mono_small, severity_colors, severity_pill};
 
 pub fn view(s: &AppState, k: &Kit) -> El {
@@ -104,7 +103,9 @@ pub fn view(s: &AppState, k: &Kit) -> El {
 
     if s.diff.files().is_empty() {
         let msg = if let Some(pr) = &s.active_pr {
-            if pr.changed_files_count > 300 {
+            if let Some(err) = &pr.diff_error {
+                err.clone()
+            } else if pr.changed_files_count > 300 {
                 format!(
                     "GitHub cannot generate a unified diff for this pull request because it exceeds 300 changed files ({} files changed, +{} / −{}). View the full files breakdown in the Overview tab.",
                     pr.changed_files_count, pr.additions, pr.deletions
@@ -121,6 +122,34 @@ pub fn view(s: &AppState, k: &Kit) -> El {
             "No diff hunks available for this pull request.".to_string()
         };
 
+        let mut empty_actions = row().gap(8.0).center_y();
+        if let Some(pr) = &s.active_pr {
+            let repo = pr.repo.clone();
+            let num = pr.pull_request_number;
+            empty_actions = empty_actions
+                .child(
+                    Button::new("Retry Diff")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::REFRESH)
+                        .on_press(move |s: &mut AppState| {
+                            s.select_pull_request(&repo, num, true);
+                        })
+                        .build(k)
+                        .key("retry-diff-empty"),
+                )
+                .child(
+                    Button::new("View Changed Files in Overview")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            s.active_tab = WorkspaceTab::Overview;
+                        })
+                        .build(k)
+                        .key("diff-empty-goto-overview"),
+                );
+        }
+
         return col()
             .key("diff-empty")
             .w_full()
@@ -133,13 +162,14 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                     .w_full()
                     .center()
                     .padding(32.0)
-                    .gap(8.0)
+                    .gap(12.0)
                     .child(
                         text(msg)
                             .font(k.ty.body_medium)
                             .color(c.text_muted)
                             .wrap(),
-                    ),
+                    )
+                    .child(empty_actions),
             );
     }
 
@@ -172,14 +202,52 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         })
         .build(s, k);
 
-    col()
+    let mut root = col()
         .key("changes-tab-root")
         .w_full()
         .h_full()
         .min_h(0.0)
         .fill(c.bg_base)
-        .child(bar)
-        .child(diff_el.grow(1.0).min_h(0.0))
+        .child(bar);
+
+    if let Some(pr) = &s.active_pr
+        && let Some(err) = &pr.diff_error
+    {
+        let repo = pr.repo.clone();
+        let num = pr.pull_request_number;
+        root = root.child(
+            row()
+                .key("changes-diff-warning-banner")
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .gap(10.0)
+                .center_y()
+                .justify_between()
+                .fill(c.warning.bg)
+                .border_sides([0.0, 0.0, 1.0, 0.0], c.warning.border)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(icon(&icons::WARNING, 14.0).color(c.warning.fg))
+                        .child(text(err.clone()).font(k.ty.small).color(c.text_base).wrap()),
+                )
+                .child(
+                    Button::new("Retry Diff")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::REFRESH)
+                        .on_press(move |s: &mut AppState| s.select_pull_request(&repo, num, true))
+                        .build(k)
+                        .key("retry-diff-banner"),
+                ),
+        );
+    }
+
+    root.child(diff_el.grow(1.0).min_h(0.0))
 }
 
 fn render_file_header_actions(k: &Kit, s: &AppState, file_idx: usize) -> El {
@@ -214,14 +282,13 @@ fn render_file_header_actions(k: &Kit, s: &AppState, file_idx: usize) -> El {
             .control_size(ControlSize::Small)
             .help("Copy file path")
             .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                if copy_to_clipboard(&copy_path).is_ok() {
-                    s.push_toast(
-                        Tone::Info,
-                        "Copied file path",
-                        Some(copy_path.clone()),
-                        tx,
-                    );
-                }
+                tx.copy(copy_path.clone());
+                s.push_toast(
+                    Tone::Info,
+                    "Copied file path",
+                    Some(copy_path.clone()),
+                    tx,
+                );
             })
             .build(k)
             .key(format!("copy-path-{file_idx}")),
@@ -229,26 +296,23 @@ fn render_file_header_actions(k: &Kit, s: &AppState, file_idx: usize) -> El {
 }
 
 fn render_annotation(k: &Kit, s: &AppState, a: &Annotation) -> El {
-    if let Some(t_idx_str) = a.id.strip_prefix("thread:") {
-        if let Ok(t_idx) = t_idx_str.parse::<usize>() {
-            if let Some(thread) = s
-                .active_pr
-                .as_ref()
-                .and_then(|pr| pr.review_threads.get(t_idx))
-            {
-                return render_thread_card(k, thread, a);
-            }
-        }
+    if let Some(t_idx_str) = a.id.strip_prefix("thread:")
+        && let Ok(t_idx) = t_idx_str.parse::<usize>()
+        && let Some(thread) = s
+            .active_pr
+            .as_ref()
+            .and_then(|pr| pr.review_threads.get(t_idx))
+    {
+        return render_thread_card(k, thread, a);
     }
 
-    if let Some(finding_id) = a.id.strip_prefix("finding:") {
-        if let Some(finding) = s
+    if let Some(finding_id) = a.id.strip_prefix("finding:")
+        && let Some(finding) = s
             .active_review
             .as_ref()
             .and_then(|r| r.findings.iter().find(|f| f.id == finding_id))
-        {
-            return render_finding_card(k, s, finding);
-        }
+    {
+        return render_finding_card(k, s, finding);
     }
 
     if a.id == "composer" {
@@ -389,8 +453,8 @@ fn render_finding_card(k: &Kit, s: &AppState, finding: &ReviewFinding) -> El {
             Button::new("View on GitHub")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(move |_: &mut AppState| {
-                    let _ = open_external_url(&url);
+                .on_press_tx(move |_: &mut AppState, tx: &mut Tx| {
+                    let _ = tx.open_url(&url);
                 })
                 .build(k),
         );
@@ -441,6 +505,8 @@ fn render_finding_card(k: &Kit, s: &AppState, finding: &ReviewFinding) -> El {
 
     if is_editing {
         let f_id = finding.id.clone();
+        let f_id_draft = finding.id.clone();
+        let f_id_discard = finding.id.clone();
         card = card
             .child(
                 TextArea::new(&s.inline_comment_edit)
@@ -455,6 +521,19 @@ fn render_finding_card(k: &Kit, s: &AppState, finding: &ReviewFinding) -> El {
                 row()
                     .gap(8.0)
                     .center_y()
+                    .flex_wrap()
+                    .child(
+                        Button::new("Save Draft")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .disabled(is_publishing)
+                            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                                let edited = s.inline_comment_edit.text.clone();
+                                s.save_finding_comment(&f_id_draft, edited, tx);
+                            })
+                            .build(k)
+                            .key(format!("save-draft-finding-{}", finding.id)),
+                    )
                     .child(
                         Button::new(if is_publishing {
                             "Publishing..."
@@ -480,17 +559,26 @@ fn render_finding_card(k: &Kit, s: &AppState, finding: &ReviewFinding) -> El {
                             })
                             .build(k)
                             .key(format!("cancel-edit-publish-{}", finding.id)),
+                    )
+                    .child(
+                        Button::new("Discard")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(is_publishing)
+                            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                                s.discard_finding(&f_id_discard, tx);
+                            })
+                            .build(k)
+                            .key(format!("discard-finding-{}", finding.id)),
                     ),
             );
-    } else if !finding.is_published() && publishable {
-        let f_id_pub = finding.id.clone();
-        let f_id_edit = finding.id.clone();
-        let initial_comment = finding.comment_body().to_string();
-
-        card = card.child(
-            row()
-                .gap(8.0)
-                .center_y()
+    } else if !finding.is_published() {
+        let mut actions = row().gap(8.0).center_y().flex_wrap();
+        if publishable {
+            let f_id_pub = finding.id.clone();
+            let f_id_edit = finding.id.clone();
+            let initial_comment = finding.comment_body().to_string();
+            actions = actions
                 .child(
                     Button::new(if is_publishing {
                         "Publishing..."
@@ -507,7 +595,7 @@ fn render_finding_card(k: &Kit, s: &AppState, finding: &ReviewFinding) -> El {
                     .key(format!("publish-finding-{}", finding.id)),
                 )
                 .child(
-                    Button::new("Edit Before Publishing")
+                    Button::new("Edit Comment")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(is_publishing)
@@ -519,8 +607,21 @@ fn render_finding_card(k: &Kit, s: &AppState, finding: &ReviewFinding) -> El {
                         })
                         .build(k)
                         .key(format!("edit-finding-{}", finding.id)),
-                ),
+                );
+        }
+        let f_id_discard = finding.id.clone();
+        actions = actions.child(
+            Button::new("Discard")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(is_publishing)
+                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    s.discard_finding(&f_id_discard, tx);
+                })
+                .build(k)
+                .key(format!("discard-finding-{}", finding.id)),
         );
+        card = card.child(actions);
     }
 
     col().w_full().px(16.0).py(6.0).fill(c.bg_base).child(card)

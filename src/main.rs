@@ -12,7 +12,9 @@ use rune_kit::shell;
 
 use crate::state::{ActiveModal, AppState, Screen, WorkspaceTab};
 
-const SCENES: &[(&str, fn(&mut AppState))] = &[
+type SceneDef = (&'static str, fn(&mut AppState));
+
+const SCENES: &[SceneDef] = &[
     ("default", |s| s.load_demo_scene("changes")),
     ("overview", |s| s.load_demo_scene("overview")),
     ("changes", |s| s.load_demo_scene("changes")),
@@ -29,6 +31,7 @@ fn init() -> AppState {
 }
 
 fn setup(s: &mut AppState, waker: Waker) {
+    s.image_cache = Some(rune::ImageCache::new(waker.clone()));
     s.waker = Some(waker);
     let args = std::env::args().collect::<Vec<_>>();
     let has_scene_arg = args.iter().any(|a| a == "--scene" || a == "--snap" || a == "--tree");
@@ -49,6 +52,14 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.modal = ActiveModal::None;
             return true;
         }
+        if s.instruction_select_open {
+            s.instruction_select_open = false;
+            return true;
+        }
+        if s.review_finding_edit.is_some() {
+            s.review_finding_edit = None;
+            return true;
+        }
         if s.inline_composer.is_some() {
             s.inline_composer = None;
             s.diff.set_selection(None);
@@ -56,7 +67,11 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.screen == Screen::Settings {
-            s.screen = Screen::Workspace;
+            if s.is_settings_dirty() {
+                s.modal = ActiveModal::ConfirmDiscardSettings;
+            } else {
+                s.screen = Screen::Workspace;
+            }
             return true;
         }
     }
@@ -72,11 +87,15 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if ev.is_command(',') {
-        s.screen = if s.screen == Screen::Settings {
-            Screen::Workspace
+        if s.screen == Screen::Settings {
+            if s.is_settings_dirty() {
+                s.modal = ActiveModal::ConfirmDiscardSettings;
+            } else {
+                s.screen = Screen::Workspace;
+            }
         } else {
-            Screen::Settings
-        };
+            s.screen = Screen::Settings;
+        }
         return true;
     }
 
@@ -98,13 +117,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if s.screen == Screen::Workspace && s.active_tab == WorkspaceTab::Changes && tx.focused().is_none() {
-        if s.diff.key(ev, tx) {
-            return true;
-        }
-    }
-
-    false
+    s.screen == Screen::Workspace
+        && s.active_tab == WorkspaceTab::Changes
+        && tx.focused().is_none()
+        && s.diff.key(ev, tx)
 }
 
 pub fn app_spec() -> AppSpec<AppState> {
@@ -167,6 +183,8 @@ mod tests {
             let probe = match scene_name {
                 "settings" => "settings-save-btn",
                 "onboarding" => "onboarding-card",
+                "review" => "review-submit-card",
+                "generating" => "activity-drawer",
                 _ => "pr-subheader",
             };
             assert!(

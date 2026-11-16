@@ -24,7 +24,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     if let Some(review) = &s.active_review {
         let findings_len = review.findings.len();
         let published_len = review.findings.iter().filter(|f| f.is_published()).count();
-        let review_card = col()
+        let mut review_card = col()
             .key("overview-ai-card")
             .w_full()
             .padding(16.0)
@@ -98,6 +98,29 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .color(c.text_muted),
             );
 
+        if review.diff_was_truncated {
+            review_card = review_card.child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .radius(k.radius.sm)
+                    .fill(c.warning.bg)
+                    .border(1.0, c.warning.border)
+                    .center_y()
+                    .child(icon(&icons::WARNING, 14.0).color(c.warning.fg))
+                    .child(
+                        text("Large diff was truncated to fit the AI agent context limit. Some changed files may not have been analyzed.")
+                            .font(k.ty.small)
+                            .color(c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    ),
+            );
+        }
+
         content = content.child(review_card);
     }
 
@@ -138,12 +161,14 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                         .color(c.text_faint),
                 ),
         )
-        .child(
+        .child({
+            let imgs = s.loaded_images.clone();
             Markdown::new(body_md)
                 .selectable(true)
                 .scroll_wide(true)
-                .build(k),
-        );
+                .images(move |src| imgs.get(src).cloned())
+                .build(k)
+        });
 
     content = content.child(description_card);
 

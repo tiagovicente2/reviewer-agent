@@ -8,6 +8,7 @@ use crate::github::check_auth_status;
 use crate::model::{CodeAgent, ColorMode, ReviewLanguage, Tone};
 use crate::state::{AppState, BackgroundMsg, Screen};
 use crate::storage::save_app_settings;
+use crate::view::mono_small;
 
 pub fn view(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
@@ -136,7 +137,7 @@ fn render_github_step(s: &AppState, k: &Kit) -> El {
             .build(k)
     };
 
-    col()
+    let mut container = col()
         .key("onboarding-step-gh")
         .w_full()
         .gap(12.0)
@@ -172,33 +173,107 @@ fn render_github_step(s: &AppState, k: &Kit) -> El {
                         .gap(6.0)
                         .center_y()
                         .child(
-                            Button::new("Re-check")
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press(|s: &mut AppState| {
-                                    s.spawn_bg(|tx, waker| {
-                                        let auth = check_auth_status();
-                                        let _ = tx.send(BackgroundMsg::AuthChecked(auth));
-                                        if let Some(w) = waker {
-                                            w();
-                                        }
-                                    });
-                                })
-                                .build(k),
+                            Button::new(if s.auth_loading {
+                                "Checking..."
+                            } else {
+                                "Re-check"
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(s.auth_loading)
+                            .on_press(|s: &mut AppState| {
+                                s.auth_loading = true;
+                                s.spawn_bg(|tx, waker| {
+                                    let auth = check_auth_status();
+                                    let _ = tx.send(BackgroundMsg::AuthChecked(auth));
+                                    if let Some(w) = waker {
+                                        w();
+                                    }
+                                });
+                            })
+                            .build(k),
                         )
                         .children(if !s.auth.authenticated {
                             Some(
-                                Button::new("Sign in with Browser")
-                                    .variant(ButtonVariant::Submit)
-                                    .control_size(ControlSize::Small)
-                                    .on_press(|s: &mut AppState| s.trigger_github_login())
-                                    .build(k),
+                                Button::new(if s.auth_loading {
+                                    "Signing in..."
+                                } else {
+                                    "Sign in with Browser"
+                                })
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Small)
+                                .disabled(s.auth_loading)
+                                .on_press(|s: &mut AppState| s.trigger_github_login())
+                                .build(k),
                             )
                         } else {
                             None
                         }),
                 ),
-        )
+        );
+
+    if let Some(err) = &s.auth.error {
+        container = container.child(
+            col()
+                .key("onboarding-auth-error")
+                .w_full()
+                .padding(12.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(c.danger.bg)
+                .border(1.0, c.danger.border)
+                .child(
+                    text("GitHub authentication issue")
+                        .font(k.ty.small_medium)
+                        .color(c.danger.fg),
+                )
+                .child(text(err.clone()).font(k.ty.small).color(c.text_base).wrap()),
+        );
+    }
+
+    if !s.login_output.is_empty() {
+        let joined = s.login_output.join("\n");
+        let joined_copy = joined.clone();
+        container = container.child(
+            col()
+                .key("onboarding-login-output")
+                .w_full()
+                .padding(12.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .fill(c.layer_02)
+                .border(1.0, c.border_weak)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .child(
+                            text("gh auth login output")
+                                .font(k.ty.small_medium)
+                                .color(c.text_muted),
+                        )
+                        .child(
+                            Button::new("Copy Output")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                                    tx.copy(joined_copy.clone());
+                                    s.push_toast(Tone::Info, "Copied login output", None, tx);
+                                })
+                                .build(k),
+                        ),
+                )
+                .child(
+                    text(joined)
+                        .font(mono_small(k))
+                        .color(c.text_base)
+                        .wrap(),
+                ),
+        );
+    }
+
+    container
 }
 
 fn render_agent_step(s: &AppState, k: &Kit) -> El {

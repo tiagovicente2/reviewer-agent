@@ -14,7 +14,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
 
     // 1. Search field + Search mode pills
     let search_input = TextInput::new(&s.search_edit)
-        .placeholder("Search PRs or paste URL / owner/repo#123")
+        .placeholder("URL / owner/repo#123 / owner/repo 123")
         .leading_icon(k.glyph.search)
         .clear_button()
         .width(None)
@@ -253,23 +253,53 @@ pub fn view(s: &AppState, k: &Kit) -> El {
 
     let prs = s.filtered_prs();
     if prs.is_empty() {
-        let empty_msg = if s.inbox_loading || s.search_loading {
-            "Loading pull requests from GitHub..."
-        } else if !s.auth.authenticated {
-            "Sign in with GitHub CLI (`gh auth login`) to load review requests."
+        if !(s.inbox_loading || s.search_loading)
+            && s.search_results.is_none()
+            && let Some(err) = &s.inbox_error
+        {
+            let err_box = col()
+                .key("inbox-error")
+                .w_full()
+                .padding(14.0)
+                .gap(8.0)
+                .radius(k.radius.md)
+                .fill(c.danger.bg)
+                .border(1.0, c.danger.border)
+                .child(
+                    text("Failed to load PR inbox")
+                        .font(k.ty.small_medium)
+                        .color(c.danger.fg),
+                )
+                .child(text(err.clone()).font(k.ty.small).color(c.text_base).wrap())
+                .child(
+                    Button::new("Retry")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::REFRESH)
+                        .on_press(|s: &mut AppState| s.refresh_inbox())
+                        .build(k)
+                        .key("inbox-retry-btn"),
+                );
+            sb = sb.child(err_box);
         } else {
-            "No pull requests match the current filter."
-        };
-        let empty_box = col()
-            .key("inbox-empty")
-            .w_full()
-            .padding(16.0)
-            .gap(8.0)
-            .radius(k.radius.md)
-            .fill(c.layer_01)
-            .border(1.0, c.border_weak)
-            .child(text(empty_msg).font(k.ty.small).color(c.text_muted).wrap());
-        sb = sb.child(empty_box);
+            let empty_msg = if s.inbox_loading || s.search_loading {
+                "Loading pull requests from GitHub..."
+            } else if !s.auth.authenticated {
+                "Sign in with GitHub CLI (`gh auth login`) to load review requests."
+            } else {
+                "No pull requests match the current filter."
+            };
+            let empty_box = col()
+                .key("inbox-empty")
+                .w_full()
+                .padding(16.0)
+                .gap(8.0)
+                .radius(k.radius.md)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(text(empty_msg).font(k.ty.small).color(c.text_muted).wrap());
+            sb = sb.child(empty_box);
+        }
     } else {
         for pr in prs {
             let pr_key = pr.key();

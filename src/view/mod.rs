@@ -37,13 +37,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let inset = cx.titlebar_inset();
 
     let base = match s.screen {
-        Screen::Onboarding => onboarding::view(s, &k),
-        Screen::Settings => settings::view(s, &k, inset, &mut layer),
+        Screen::Onboarding => onboarding::view(s, k),
+        Screen::Settings => settings::view(s, k, inset, &mut layer),
         Screen::Workspace => {
-            let left = sidebar::view(s, &k);
-            let toolbar = workspace::toolbar(s, &k);
-            let center = workspace::view(s, &k, &mut layer);
-            let right = inspector::view(s, &k);
+            let left = sidebar::view(s, k);
+            let toolbar = workspace::toolbar(s, k);
+            let center = workspace::view(s, k, &mut layer);
+            let right = inspector::view(s, k);
 
             SplitView::new(center)
                 .sidebar(&s.sidebar, |s: &mut AppState| &mut s.sidebar, left)
@@ -77,11 +77,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                         .spring(Spring::new(0.18, 0.0)),
                 )
                 .reduced_motion(cx.is_reduced_motion())
-                .build(&k)
+                .build(k)
         }
     };
 
-    modals::build(s, &k, &mut layer);
+    modals::build(s, k, &mut layer);
 
     if !s.toasts.is_empty() {
         let mut region = ToastRegion::new();
@@ -101,9 +101,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             if let Some(desc) = &item.description {
                 t = t.description(desc.clone());
             }
-            region = region.toast(t.build(&k));
+            region = region.toast(t.build(k));
         }
-        layer.push(region.build(&k));
+        layer.push(region.build(k));
     }
 
     rune_kit::root(base, layer)

@@ -69,7 +69,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
 }
 
 fn render_files_tab(s: &AppState, k: &Kit) -> El {
-    let c = k.c.clone();
+    let c = k.c;
 
     if s.diff.files().is_empty() {
         return col()

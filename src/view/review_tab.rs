@@ -1,4 +1,4 @@
-use rune::{col, icon, row, text, El, Tx};
+use rune::{col, icon, row, text, El, TextEdit, Tx};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
     SegmentedControl, TextArea,
@@ -9,7 +9,6 @@ use crate::model::{ReviewFinding, ReviewSeverity, ReviewSubmitEvent};
 use crate::policy::{
     get_review_submission_policy, is_publishable_finding, ReviewSubmissionPolicyInput,
 };
-use crate::process::open_external_url;
 use crate::state::{ActiveModal, AppState, FindingFilter};
 use crate::view::{mono_small, scroll_y, severity_colors, severity_pill, verdict_pill};
 
@@ -21,7 +20,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
 
     let Some(review) = &s.active_review else {
         let is_generating = s.review_generating_key.is_some();
-        return col()
+        let mut empty_col = col()
             .key("review-tab-empty")
             .w_full()
             .h_full()
@@ -46,23 +45,43 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 ))
                 .font(k.ty.small)
                 .color(c.text_muted),
-            )
-            .child(
-                Button::new(if is_generating {
-                    "Streaming Review..."
-                } else {
-                    "Run AI Review Now"
-                })
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::BRAIN)
-                .disabled(is_generating)
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
-                    s.start_generate_review(tx);
-                })
-                .build(k)
-                .key("empty-run-review-btn"),
             );
+
+        if let Some(err) = &s.review_generation_error {
+            empty_col = empty_col.child(
+                col()
+                    .key("review-empty-error")
+                    .w(480.0)
+                    .padding(12.0)
+                    .gap(4.0)
+                    .radius(k.radius.md)
+                    .fill(c.danger.bg)
+                    .border(1.0, c.danger.border)
+                    .child(
+                        text("Previous review generation failed")
+                            .font(k.ty.small_medium)
+                            .color(c.danger.fg),
+                    )
+                    .child(text(err.clone()).font(k.ty.small).color(c.text_base).wrap()),
+            );
+        }
+
+        return empty_col.child(
+            Button::new(if is_generating {
+                "Streaming Review..."
+            } else {
+                "Run AI Review Now"
+            })
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::BRAIN)
+            .disabled(is_generating)
+            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                s.start_generate_review(tx);
+            })
+            .build(k)
+            .key("empty-run-review-btn"),
+        );
     };
 
     let mut content = col()
@@ -111,6 +130,52 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                     .key("stale-rerun-btn"),
             );
         content = content.child(stale_banner);
+    }
+
+    if let Some(err) = &s.review_generation_error {
+        content = content.child(
+            row()
+                .key("review-gen-error-banner")
+                .w_full()
+                .padding(12.0)
+                .gap(10.0)
+                .radius(k.radius.md)
+                .fill(c.danger.bg)
+                .border(1.0, c.danger.border)
+                .center_y()
+                .child(icon(&icons::WARNING, 16.0).color(c.danger.fg))
+                .child(
+                    text(format!("Last AI review generation failed: {err}"))
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+
+    if review.diff_was_truncated {
+        content = content.child(
+            row()
+                .key("diff-truncated-banner")
+                .w_full()
+                .padding(12.0)
+                .gap(10.0)
+                .radius(k.radius.md)
+                .fill(c.warning.bg)
+                .border(1.0, c.warning.border)
+                .center_y()
+                .child(icon(&icons::WARNING, 16.0).color(c.warning.fg))
+                .child(
+                    text("Large PR diff exceeded the AI context limit and was truncated. Findings cover only the analyzed prefix of changed files.")
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
     }
 
     // 2. Verdict & Summary Card
@@ -197,7 +262,52 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         findings: &review.findings,
         body: &s.review_body_edit.text,
         unpublished_publishable_findings_count: unpublished_actionable,
+        submitting_review: s.submitting_review,
+        current_username: s.auth.username.as_deref(),
+        detail: Some(pr),
+        reviewed_head_sha: Some(review.reviewed_head_sha.as_str()),
     });
+
+    let mut reason_col = col().gap(2.0).grow(1.0).min_w(0.0);
+    match (
+        policy.approve_disabled_reason.as_deref(),
+        policy.request_changes_disabled_reason.as_deref(),
+    ) {
+        (Some(a), Some(r)) if a == r => {
+            reason_col = reason_col.child(
+                text(a.to_string())
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .wrap(),
+            );
+        }
+        (a, r) => {
+            if let Some(a) = a {
+                reason_col = reason_col.child(
+                    text(format!("Approve: {a}"))
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .wrap(),
+                );
+            }
+            if let Some(r) = r {
+                reason_col = reason_col.child(
+                    text(format!("Request Changes: {r}"))
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .wrap(),
+                );
+            }
+            if a.is_none() && r.is_none() {
+                reason_col = reason_col.child(
+                    text("Reviews are never submitted without your explicit confirmation.")
+                        .font(k.ty.small)
+                        .color(c.text_faint)
+                        .wrap(),
+                );
+            }
+        }
+    }
 
     let submit_card = col()
         .key("review-submit-card")
@@ -252,17 +362,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .justify_between()
                 .flex_wrap()
                 .gap(8.0)
-                .child(
-                    text(
-                        policy
-                            .approve_disabled_reason
-                            .as_deref()
-                            .or(policy.request_changes_disabled_reason.as_deref())
-                            .unwrap_or("Reviews are never submitted without your explicit confirmation."),
-                    )
-                    .font(k.ty.small)
-                    .color(c.text_faint),
-                )
+                .child(reason_col)
                 .child(
                     row()
                         .gap(8.0)
@@ -407,6 +507,7 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
 
     let f_id_jump = finding.id.clone();
     let f_id_pub = finding.id.clone();
+    let is_editing = matches!(&s.review_finding_edit, Some((id, _)) if id == &finding.id);
 
     let mut actions = row().gap(6.0).center_y();
     if !finding.file_path.is_empty() {
@@ -439,27 +540,56 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .help("Open comment on GitHub")
-                    .on_press(move |_: &mut AppState| {
-                        let _ = open_external_url(&url);
+                    .on_press_tx(move |_: &mut AppState, tx: &mut Tx| {
+                        let _ = tx.open_url(&url);
                     })
                     .build(k),
             );
         }
-    } else if publishable {
+    } else {
+        if publishable && !is_editing {
+            let f_id_edit = finding.id.clone();
+            let initial_comment = finding.comment_body().to_string();
+            actions = actions
+                .child(
+                    Button::new(if is_publishing {
+                        "Publishing..."
+                    } else {
+                        "Publish Inline"
+                    })
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(is_publishing)
+                    .on_press(move |s: &mut AppState| {
+                        s.trigger_publish_finding(&f_id_pub, None);
+                    })
+                    .build(k)
+                    .key(format!("review-tab-pub-{}", finding.id)),
+                )
+                .child(
+                    Button::new("Edit")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(is_publishing)
+                        .on_press(move |s: &mut AppState| {
+                            s.review_finding_edit =
+                                Some((f_id_edit.clone(), TextEdit::new(initial_comment.clone())));
+                        })
+                        .build(k)
+                        .key(format!("review-tab-edit-{}", finding.id)),
+                );
+        }
+        let f_id_discard = finding.id.clone();
         actions = actions.child(
-            Button::new(if is_publishing {
-                "Publishing..."
-            } else {
-                "Publish Inline"
-            })
-            .variant(ButtonVariant::Submit)
-            .control_size(ControlSize::Small)
-            .disabled(is_publishing)
-            .on_press(move |s: &mut AppState| {
-                s.trigger_publish_finding(&f_id_pub, None);
-            })
-            .build(k)
-            .key(format!("review-tab-pub-{}", finding.id)),
+            Button::new("Discard")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(is_publishing)
+                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    s.discard_finding(&f_id_discard, tx);
+                })
+                .build(k)
+                .key(format!("review-tab-discard-{}", finding.id)),
         );
     }
 
@@ -502,6 +632,112 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
                 .color(c.text_base)
                 .wrap(),
         );
+
+    if is_editing
+        && let Some((_, edit_state)) = &s.review_finding_edit
+    {
+        let f_id_draft = finding.id.clone();
+        let f_id_send = finding.id.clone();
+        card = card.child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    TextArea::new(edit_state)
+                        .label("Edit inline GitHub comment")
+                        .rows(3)
+                        .width(None)
+                        .on_edit(|s: &mut AppState| {
+                            s.review_finding_edit
+                                .as_mut()
+                                .map(|(_, ed)| ed)
+                                .unwrap_or(&mut s.inline_comment_edit)
+                        })
+                        .build(k)
+                        .key(format!("review-finding-editor-{}", finding.id)),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            Button::new("Save Draft")
+                                .variant(ButtonVariant::Neutral)
+                                .control_size(ControlSize::Small)
+                                .disabled(is_publishing)
+                                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                                    let edited = s
+                                        .review_finding_edit
+                                        .as_ref()
+                                        .map(|(_, ed)| ed.text.clone())
+                                        .unwrap_or_default();
+                                    s.save_finding_comment(&f_id_draft, edited, tx);
+                                })
+                                .build(k)
+                                .key(format!("review-finding-save-{}", finding.id)),
+                        )
+                        .child(
+                            Button::new(if is_publishing {
+                                "Publishing..."
+                            } else {
+                                "Save & Publish"
+                            })
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .disabled(is_publishing)
+                            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                                let edited = s
+                                    .review_finding_edit
+                                    .as_ref()
+                                    .map(|(_, ed)| ed.text.trim().to_string())
+                                    .unwrap_or_default();
+                                if s.save_finding_comment_by_id(&f_id_send, edited.clone()).is_ok() {
+                                    s.trigger_publish_finding(&f_id_send, Some(edited));
+                                } else {
+                                    s.save_finding_comment(&f_id_send, edited, tx);
+                                }
+                            })
+                            .build(k)
+                            .key(format!("review-finding-publish-{}", finding.id)),
+                        )
+                        .child(
+                            Button::new("Cancel")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press(|s: &mut AppState| {
+                                    s.review_finding_edit = None;
+                                })
+                                .build(k)
+                                .key(format!("review-finding-cancel-{}", finding.id)),
+                        ),
+                ),
+        );
+    } else if let Some(draft) = finding
+        .suggested_comment_body
+        .as_deref()
+        .filter(|d| !d.trim().is_empty() && d.trim() != finding.body.trim())
+    {
+        card = card.child(
+            col()
+                .w_full()
+                .padding(10.0)
+                .gap(4.0)
+                .radius(k.radius.sm)
+                .fill(c.layer_02)
+                .border(0.5, c.border_weak)
+                .child(
+                    text("GitHub comment draft")
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted),
+                )
+                .child(
+                    text(draft.to_string())
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .wrap(),
+                ),
+        );
+    }
 
     if let Some(fix) = finding
         .fix_suggestion

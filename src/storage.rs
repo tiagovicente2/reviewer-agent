@@ -71,8 +71,22 @@ pub fn legacy_electron_data_dirs() -> Vec<PathBuf> {
             dirs.push(p.join("reviewer-agent"));
         }
     }
+    if let Some(xdg_data) = env::var_os("XDG_DATA_HOME") {
+        let p = PathBuf::from(xdg_data);
+        if !p.as_os_str().is_empty() {
+            dirs.push(p.join("reviewer-agent"));
+        }
+    }
+    if let Some(appdata) = env::var_os("APPDATA") {
+        let p = PathBuf::from(appdata);
+        if !p.as_os_str().is_empty() {
+            dirs.push(p.join("Reviewer Agent"));
+            dirs.push(p.join("reviewer-agent"));
+        }
+    }
     dirs.push(home.join(".config").join("Reviewer Agent"));
     dirs.push(home.join(".config").join("reviewer-agent"));
+    dirs.push(home.join(".local").join("share").join("reviewer-agent"));
     dirs.push(
         home.join("Library")
             .join("Application Support")
@@ -104,8 +118,20 @@ pub fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, content)
         .map_err(|e| format!("Failed to write temp file `{}`: {e}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .map_err(|e| format!("Failed to rename temp file to `{}`: {e}", path.display()))
+    if let Err(err) = fs::rename(&tmp, path) {
+        if cfg!(windows) && path.exists() {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp, path).map_err(|e| {
+                format!("Failed to rename temp file to `{}`: {e}", path.display())
+            })?;
+        } else {
+            return Err(format!(
+                "Failed to rename temp file to `{}`: {err}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -246,12 +272,12 @@ pub fn get_reviewer_instructions() -> Vec<CustomInstruction> {
 
 pub fn get_reviewer_instructions_for_dir(dir: &Path) -> Vec<CustomInstruction> {
     let json_path = dir.join("reviewer-instructions.json");
-    if let Ok(raw) = fs::read_to_string(&json_path) {
-        if let Ok(parsed) = serde_json::from_str::<Vec<CustomInstruction>>(&raw) {
-            let cleaned = normalize_instructions(&parsed);
-            if !cleaned.is_empty() {
-                return cleaned;
-            }
+    if let Ok(raw) = fs::read_to_string(&json_path)
+        && let Ok(parsed) = serde_json::from_str::<Vec<CustomInstruction>>(&raw)
+    {
+        let cleaned = normalize_instructions(&parsed);
+        if !cleaned.is_empty() {
+            return cleaned;
         }
     }
 
@@ -558,49 +584,66 @@ impl ReviewStore {
         if self.path.is_file() {
             return;
         }
-        let Some(parent) = self.path.parent() else {
-            return;
-        };
-        let sqlite_path = parent.join("reviews.sqlite");
-        if !sqlite_path.is_file() {
-            return;
+        let mut candidates = Vec::new();
+        if let Some(parent) = self.path.parent() {
+            candidates.push(parent.join("review-agent.sqlite"));
+            candidates.push(parent.join("reviews.sqlite"));
         }
-        let query = "SELECT repo, pull_request_number, head_sha, review_json, updated_at FROM generated_reviews ORDER BY updated_at DESC LIMIT 200;";
-        let sqlite_str = sqlite_path.to_string_lossy();
-        let Ok(res) = run_command(
-            "sqlite3",
-            &["-json", &sqlite_str, query],
-            None,
-            &[],
-            Duration::from_secs(5),
-        ) else {
+        for dir in legacy_electron_data_dirs() {
+            candidates.push(dir.join("review-agent.sqlite"));
+            candidates.push(dir.join("reviews.sqlite"));
+        }
+
+        let Some(sqlite_path) = candidates.into_iter().find(|p| p.is_file()) else {
             return;
         };
-        if !res.is_success() || res.stdout.trim().is_empty() {
+        let sqlite_str = sqlite_path.to_string_lossy();
+        let queries = [
+            "SELECT repo, pr_number, head_sha, review_json, updated_at FROM generated_reviews ORDER BY updated_at DESC LIMIT 200;",
+            "SELECT repo, pull_request_number AS pr_number, head_sha, review_json, updated_at FROM generated_reviews ORDER BY updated_at DESC LIMIT 200;",
+        ];
+
+        let mut stdout = String::new();
+        for query in queries {
+            if let Ok(res) = run_command(
+                "sqlite3",
+                &["-json", &sqlite_str, query],
+                None,
+                &[],
+                Duration::from_secs(5),
+            ) && res.is_success()
+                && !res.stdout.trim().is_empty()
+            {
+                stdout = res.stdout;
+                break;
+            }
+        }
+        if stdout.trim().is_empty() {
             return;
         }
 
         #[derive(Deserialize)]
         struct SqliteRow {
             repo: String,
-            pull_request_number: u64,
+            #[serde(alias = "pull_request_number")]
+            pr_number: u64,
             head_sha: String,
             review_json: String,
             updated_at: String,
         }
 
-        let Ok(rows) = serde_json::from_str::<Vec<SqliteRow>>(&res.stdout) else {
+        let Ok(rows) = serde_json::from_str::<Vec<SqliteRow>>(&stdout) else {
             return;
         };
         let mut map = HashMap::new();
         for row in rows {
             if let Ok(review) = serde_json::from_str::<GeneratedReview>(&row.review_json) {
-                let key = format!("{}#{}:{}", row.repo, row.pull_request_number, row.head_sha);
+                let key = format!("{}#{}:{}", row.repo, row.pr_number, row.head_sha);
                 map.insert(
                     key,
                     StoredReviewRecord {
                         repo: row.repo,
-                        pull_request_number: row.pull_request_number,
+                        pull_request_number: row.pr_number,
                         head_sha: row.head_sha,
                         review,
                         updated_at: row.updated_at,

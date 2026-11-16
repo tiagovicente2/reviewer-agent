@@ -136,9 +136,9 @@ impl CodeAgent {
     pub fn default_model(self) -> &'static str {
         match self {
             Self::Pi => "pi-agent",
-            Self::Claude => "opus",
+            Self::Claude => "sonnet",
             Self::Opencode => "opencode/default",
-            Self::Codex => "gpt-5.6-sol",
+            Self::Codex => "gpt-5.3-codex",
         }
     }
 
@@ -474,6 +474,8 @@ pub struct GitHubPullRequestDetails {
     pub files: Vec<ChangedFile>,
     #[serde(default)]
     pub diff: String,
+    #[serde(skip)]
+    pub diff_error: Option<String>,
 }
 
 impl GitHubPullRequestDetails {

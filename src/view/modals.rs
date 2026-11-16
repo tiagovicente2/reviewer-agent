@@ -1,11 +1,11 @@
-use rune::{col, row, text, El};
+use rune::{col, row, text, El, Tx};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, Kit, TextArea, TextInput,
 };
 
 use crate::model::{CustomInstruction, ReviewSubmitEvent};
 use crate::policy::is_publishable_finding;
-use crate::state::{ActiveModal, AppState};
+use crate::state::{ActiveModal, AppState, Screen};
 use crate::storage::save_app_settings;
 use crate::view::{mono_small, scroll_y};
 
@@ -200,27 +200,38 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                             .on_press(move |s: &mut AppState| {
                                 let name = s.instruction_name_edit.text.trim().to_string();
                                 let content = s.instruction_body_edit.text.clone();
-                                if let Some(idx) = index {
-                                    if let Some(existing) =
+                                if let Some(idx) = index
+                                    && let Some(existing) =
                                         s.settings.custom_instructions.get_mut(idx)
-                                    {
-                                        if !name.is_empty() {
-                                            existing.name = name;
-                                        }
-                                        existing.content = content;
+                                {
+                                    if !name.is_empty() {
+                                        existing.name = name;
                                     }
+                                    existing.content = content;
                                 } else {
                                     let next_num = s.settings.custom_instructions.len() + 1;
+                                    let mut id_num = next_num;
+                                    while s
+                                        .settings
+                                        .custom_instructions
+                                        .iter()
+                                        .any(|i| i.id == format!("instruction-{id_num}"))
+                                    {
+                                        id_num += 1;
+                                    }
+                                    let new_id = format!("instruction-{id_num}");
                                     s.settings.custom_instructions.push(CustomInstruction {
-                                        id: format!("instruction-{next_num}"),
+                                        id: new_id.clone(),
                                         name: if name.is_empty() {
-                                            format!("Instruction {next_num}")
+                                            format!("Instruction {id_num}")
                                         } else {
                                             name
                                         },
                                         content,
                                     });
+                                    s.selected_instruction_id = Some(new_id);
                                 }
+                                s.sync_selected_instruction();
                                 let _ = save_app_settings(&s.settings);
                                 s.modal = ActiveModal::None;
                             })
@@ -287,7 +298,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
         let body = col()
             .w_full()
-            .h_full()
+            .max_h(440.0)
             .min_h(0.0)
             .padding(16.0)
             .gap(12.0)
@@ -316,6 +327,67 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .open(true)
             .width(560.0)
             .description("Diagnostic details from GitHub CLI and coding agent commands.")
+            .child(body)
+            .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
+            .build(k, layer);
+    }
+
+    // 5. Confirm Discard Settings Modal
+    if matches!(s.modal, ActiveModal::ConfirmDiscardSettings) {
+        let body = col()
+            .w_full()
+            .padding(16.0)
+            .gap(14.0)
+            .child(
+                text("Your Markdown export folder edit has not been saved yet. Save it before returning to the workspace?")
+                    .font(k.ty.body)
+                    .color(c.text_base)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Stay")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|s: &mut AppState| s.modal = ActiveModal::None)
+                            .build(k)
+                            .key("modal-discard-stay"),
+                    )
+                    .child(
+                        Button::new("Discard Changes")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .on_press(|s: &mut AppState| {
+                                s.discard_settings_edits();
+                                s.modal = ActiveModal::None;
+                                s.screen = Screen::Workspace;
+                            })
+                            .build(k)
+                            .key("modal-discard-confirm"),
+                    )
+                    .child(
+                        Button::new("Save & Leave")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Regular)
+                            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                                s.persist_settings(tx);
+                                s.modal = ActiveModal::None;
+                                s.screen = Screen::Workspace;
+                            })
+                            .build(k)
+                            .key("modal-save-leave"),
+                    ),
+            );
+
+        Dialog::new("confirm-discard-settings", "Unsaved Settings Changes")
+            .open(true)
+            .fit()
+            .width(460.0)
+            .description("Choose what to do with your pending changes.")
             .child(body)
             .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
             .build(k, layer);
