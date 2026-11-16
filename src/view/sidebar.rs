@@ -1,32 +1,39 @@
-use rune::{col, icon, oklch, row, text, Color, El, TextEdit, Tx};
-use rune_kit::shell::{RowStatus, Sidebar, SidebarRow};
+use rune::{col, icon, oklch, row, text, Color, El, Tx};
+use rune_kit::shell::{RowStatus, Sidebar, SidebarRow, SidebarSection};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
     SegmentedControl, TextInput,
 };
 use rune_theme_opencode::icons;
 
-use crate::model::{InboxFilter, ReviewRequestType, SearchMode};
+use crate::model::{GitHubPullRequestSummary, InboxFilter, ReviewRequestType, SearchMode};
 use crate::state::{ActiveModal, AppState, Screen};
 use crate::view::skeleton_bar;
 
 pub fn view(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
+    let has_query = !s.search_edit.text.trim().is_empty();
 
-    // 1. Search field + Search mode pills
-    let search_input = TextInput::new(&s.search_edit)
-        .placeholder("URL / owner/repo#123 / owner/repo 123")
+    // 1. Search field (filters inbox live on every keystroke; Enter/Search queries GitHub)
+    let mut search_builder = TextInput::new(&s.search_edit)
+        .placeholder(s.search_mode.placeholder())
         .leading_icon(k.glyph.search)
         .clear_button()
         .width(None)
         .on_edit(|s: &mut AppState| &mut s.search_edit)
         .on_submit(|s: &mut AppState, _| s.run_search())
-        .on_action(|s: &mut AppState, _| {
-            s.search_edit = TextEdit::new("");
-            s.search_results = None;
-        })
-        .build(k)
-        .key("sidebar-search");
+        .on_action(|s: &mut AppState, _| s.clear_inbox_filters());
+    if has_query {
+        search_builder = search_builder.trailing(
+            Button::new("Search")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| s.run_search())
+                .build(k)
+                .key("inbox-remote-search-btn"),
+        );
+    }
+    let search_input = search_builder.build(k).key("sidebar-search");
 
     let mut mode_pills = row().w_full().gap(4.0).flex_wrap().center_y();
     for mode in SearchMode::ALL {
@@ -51,7 +58,12 @@ pub fn view(s: &AppState, k: &Kit) -> El {
             .hover(c.hover)
             .on_press(move |s: &mut AppState| {
                 s.search_mode = mode;
-                if !s.search_edit.text.trim().is_empty() {
+                if mode == SearchMode::Smart {
+                    s.selected_repo_filter = None;
+                    s.selected_author_filter = None;
+                    s.selected_reviewer_filter = None;
+                }
+                if s.search_results.is_some() && !s.search_edit.text.trim().is_empty() {
                     s.run_search();
                 }
             })
@@ -63,30 +75,151 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         mode_pills = mode_pills.child(pill);
     }
 
-    // 2. Inbox filter segmented control (All / Direct / Team) — single-pass count & filter
-    let source_prs = s.search_results.as_deref().unwrap_or(&s.inbox_prs);
-    let mut direct_count = 0usize;
-    let mut team_count = 0usize;
-    let mut prs = Vec::with_capacity(source_prs.len());
-    for pr in source_prs {
-        match pr.review_request_type {
-            ReviewRequestType::Direct => {
-                direct_count += 1;
-                if matches!(s.inbox_filter, InboxFilter::All | InboxFilter::Direct) {
-                    prs.push(pr);
+    // 2. Single-pass filtered PRs + Direct/Team counts + quick facet chips
+    let (query_matched, direct_count, team_count, prs) = s.filtered_prs_with_counts();
+    let total_for_type_tabs = direct_count + team_count;
+
+    let mut facet_chips: Vec<El> = Vec::new();
+    if s.search_mode == SearchMode::Repo || s.selected_repo_filter.is_some() {
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for pr in &query_matched {
+            if let Some((_, count)) = counts.iter_mut().find(|(r, _)| r == &pr.repo) {
+                *count += 1;
+            } else {
+                counts.push((pr.repo.clone(), 1));
+            }
+        }
+        if counts.len() > 1 || s.selected_repo_filter.is_some() {
+            facet_chips.push(filter_chip(
+                k,
+                "facet-repo-all",
+                "All repos".to_string(),
+                s.selected_repo_filter.is_none(),
+                |s: &mut AppState| s.selected_repo_filter = None,
+            ));
+            for (repo, count) in counts.iter().take(10) {
+                let short_name = repo.split('/').nth(1).unwrap_or(repo);
+                let duplicate_short = counts
+                    .iter()
+                    .filter(|(other, _)| other.split('/').nth(1).unwrap_or(other) == short_name)
+                    .count()
+                    > 1;
+                let label = if duplicate_short {
+                    format!("{repo} ({count})")
+                } else {
+                    format!("{short_name} ({count})")
+                };
+                let active = s.selected_repo_filter.as_deref() == Some(repo.as_str());
+                let target = repo.clone();
+                facet_chips.push(filter_chip(
+                    k,
+                    format!("facet-repo-{repo}"),
+                    label,
+                    active,
+                    move |s: &mut AppState| {
+                        if s.selected_repo_filter.as_deref() == Some(target.as_str()) {
+                            s.selected_repo_filter = None;
+                        } else {
+                            s.selected_repo_filter = Some(target.clone());
+                        }
+                    },
+                ));
+            }
+        }
+    } else if s.search_mode == SearchMode::Author || s.selected_author_filter.is_some() {
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for pr in &query_matched {
+            if let Some((_, count)) = counts
+                .iter_mut()
+                .find(|(a, _)| a.eq_ignore_ascii_case(&pr.author))
+            {
+                *count += 1;
+            } else {
+                counts.push((pr.author.clone(), 1));
+            }
+        }
+        if counts.len() > 1 || s.selected_author_filter.is_some() {
+            facet_chips.push(filter_chip(
+                k,
+                "facet-author-all",
+                "All authors".to_string(),
+                s.selected_author_filter.is_none(),
+                |s: &mut AppState| s.selected_author_filter = None,
+            ));
+            for (author, count) in counts.into_iter().take(8) {
+                let active = s
+                    .selected_author_filter
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&author));
+                let target = author.clone();
+                facet_chips.push(filter_chip(
+                    k,
+                    format!("facet-author-{author}"),
+                    format!("@{author} ({count})"),
+                    active,
+                    move |s: &mut AppState| {
+                        if s.selected_author_filter
+                            .as_deref()
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(&target))
+                        {
+                            s.selected_author_filter = None;
+                        } else {
+                            s.selected_author_filter = Some(target.clone());
+                        }
+                    },
+                ));
+            }
+        }
+    } else if s.search_mode == SearchMode::ReviewRequested || s.selected_reviewer_filter.is_some() {
+        let mut counts: Vec<(String, usize)> = Vec::new();
+        for pr in &query_matched {
+            for rev in &pr.requested_reviewers {
+                if let Some((_, count)) = counts
+                    .iter_mut()
+                    .find(|(r, _)| r.eq_ignore_ascii_case(rev))
+                {
+                    *count += 1;
+                } else {
+                    counts.push((rev.clone(), 1));
                 }
             }
-            ReviewRequestType::Team => {
-                team_count += 1;
-                if matches!(s.inbox_filter, InboxFilter::All | InboxFilter::Team) {
-                    prs.push(pr);
-                }
+        }
+        if !counts.is_empty() || s.selected_reviewer_filter.is_some() {
+            facet_chips.push(filter_chip(
+                k,
+                "facet-reviewer-all",
+                "All reviewers".to_string(),
+                s.selected_reviewer_filter.is_none(),
+                |s: &mut AppState| s.selected_reviewer_filter = None,
+            ));
+            for (rev, count) in counts.into_iter().take(8) {
+                let active = s
+                    .selected_reviewer_filter
+                    .as_deref()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&rev));
+                let target = rev.clone();
+                facet_chips.push(filter_chip(
+                    k,
+                    format!("facet-reviewer-{rev}"),
+                    format!("{rev} ({count})"),
+                    active,
+                    move |s: &mut AppState| {
+                        if s.selected_reviewer_filter
+                            .as_deref()
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(&target))
+                        {
+                            s.selected_reviewer_filter = None;
+                        } else {
+                            s.selected_reviewer_filter = Some(target.clone());
+                        }
+                    },
+                ));
             }
         }
     }
 
     let seg_labels = [
-        format!("All ({})", source_prs.len()),
+        format!("All ({total_for_type_tabs})"),
         format!("Direct ({direct_count})"),
         format!("Team ({team_count})"),
     ];
@@ -109,9 +242,10 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .build(k)
         .key("inbox-filter");
 
-    // 3. Header title row with Refresh & Clear Search
-    let is_searching = s.search_results.is_some();
-    let header_title = if is_searching {
+    // 3. Header title row with Refresh & Reset Filters
+    let is_remote_searching = has_query && s.search_results.is_some();
+    let has_active_filter = s.has_active_inbox_filter();
+    let header_title = if is_remote_searching {
         "Search Results"
     } else {
         "Review Inbox"
@@ -138,15 +272,12 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         );
 
     let mut header_actions = row().gap(4.0).center_y();
-    if is_searching {
+    if has_active_filter {
         header_actions = header_actions.child(
             Button::new("Reset")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(|s: &mut AppState| {
-                    s.search_results = None;
-                    s.search_edit = TextEdit::new("");
-                })
+                .on_press(|s: &mut AppState| s.clear_inbox_filters())
                 .build(k)
                 .key("clear-search"),
         );
@@ -162,15 +293,26 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     );
     header_bar = header_bar.child(header_actions);
 
-    let header_block = col()
+    let mut header_block = col()
         .key("sidebar-controls")
         .w_full()
         .gap(8.0)
         .pb(6.0)
         .child(header_bar)
         .child(search_input)
-        .child(mode_pills)
-        .child(filter_seg);
+        .child(mode_pills);
+    if !facet_chips.is_empty() {
+        header_block = header_block.child(
+            row()
+                .key("sidebar-facet-chips")
+                .w_full()
+                .gap(4.0)
+                .flex_wrap()
+                .center_y()
+                .children(facet_chips),
+        );
+    }
+    header_block = header_block.child(filter_seg);
 
     // 4. Footer status bar (Auth status + Agent + Settings + Error log)
     let auth_label = if s.auth_loading {
@@ -337,7 +479,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
             } else {
                 "No pull requests match the current filter."
             };
-            let empty_box = col()
+            let mut empty_box = col()
                 .key("inbox-empty")
                 .w_full()
                 .padding(16.0)
@@ -346,6 +488,30 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .fill(c.layer_01)
                 .border(1.0, c.border_weak)
                 .child(text(empty_msg).font(k.ty.small).color(c.text_muted).wrap());
+            if has_query || has_active_filter {
+                let mut actions = row().gap(6.0).flex_wrap();
+                if has_query && !s.search_loading {
+                    actions = actions.child(
+                        Button::new("Search GitHub")
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| s.run_search())
+                            .build(k)
+                            .key("inbox-empty-remote-search"),
+                    );
+                }
+                if has_active_filter {
+                    actions = actions.child(
+                        Button::new("Reset filters")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| s.clear_inbox_filters())
+                            .build(k)
+                            .key("inbox-empty-reset"),
+                    );
+                }
+                empty_box = empty_box.child(actions);
+            }
             sb = sb.child(empty_box);
         }
     } else {
@@ -365,47 +531,106 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                     .child(text("Searching GitHub...").font(k.ty.small).color(c.info.fg)),
             );
         }
+
+        // Group pull requests by repository cleanly at startup and while browsing
+        let mut groups: Vec<(&str, Vec<&GitHubPullRequestSummary>)> = Vec::new();
         for pr in prs {
-            let pr_key = pr.key();
-            let repo = pr.repo.clone();
-            let number = pr.number;
-            let selected = s.selected_pr_key.as_deref() == Some(pr_key.as_str());
-            let generating = s.review_generating_key.as_deref() == Some(pr_key.as_str());
+            if let Some((_, group_list)) = groups.iter_mut().find(|(r, _)| *r == pr.repo) {
+                group_list.push(pr);
+            } else {
+                groups.push((pr.repo.as_str(), vec![pr]));
+            }
+        }
 
-            let subtitle = format!(
-                "{}#{} · @{}{}",
-                pr.repo,
-                pr.number,
-                pr.author,
-                if pr.is_draft {
-                    " · Draft"
-                } else if pr.review_request_type == ReviewRequestType::Team {
-                    " · Team"
-                } else {
-                    ""
-                }
-            );
-
-            let mut r = SidebarRow::new(pr.title.clone())
-                .height(48.0)
-                .avatar(repo_avatar(&pr.repo, k))
-                .subtitle(subtitle)
-                .selected(selected)
-                .on_select(move |s: &mut AppState, _: &mut Tx| {
-                    s.select_pull_request(&repo, number, false);
+        for (repo_name, group_prs) in groups {
+            let repo_toggle = repo_name.to_string();
+            let collapsed = s.collapsed_repo_sections.contains(repo_name);
+            let mut section = SidebarSection::new(repo_name)
+                .key(format!("repo-section-{repo_name}"))
+                .count(group_prs.len())
+                .collapsed(collapsed)
+                .on_toggle(move |s: &mut AppState, _| {
+                    s.toggle_repo_section(&repo_toggle);
                 });
 
-            if generating {
-                r = r.status(RowStatus::Busy);
-            } else if pr.review_request_type == ReviewRequestType::Direct && !pr.is_draft {
-                r = r.status(RowStatus::Unread);
+            for pr in group_prs {
+                let pr_key = pr.key();
+                let repo = pr.repo.clone();
+                let number = pr.number;
+                let selected = s.selected_pr_key.as_deref() == Some(pr_key.as_str());
+                let generating = s.review_generating_key.as_deref() == Some(pr_key.as_str());
+
+                let subtitle = format!(
+                    "#{} · @{}{}",
+                    pr.number,
+                    pr.author,
+                    if pr.is_draft {
+                        " · Draft"
+                    } else if pr.review_request_type == ReviewRequestType::Team {
+                        " · Team"
+                    } else {
+                        ""
+                    }
+                );
+
+                let mut r = SidebarRow::new(pr.title.clone())
+                    .height(48.0)
+                    .avatar(repo_avatar(&pr.repo, k))
+                    .subtitle(subtitle)
+                    .selected(selected)
+                    .on_select(move |s: &mut AppState, _: &mut Tx| {
+                        s.select_pull_request(&repo, number, false);
+                    });
+
+                if generating {
+                    r = r.status(RowStatus::Busy);
+                } else if pr.review_request_type == ReviewRequestType::Direct && !pr.is_draft {
+                    r = r.status(RowStatus::Unread);
+                }
+
+                section = section.row(r.build(k).key(format!("pr-row-{pr_key}")));
             }
 
-            sb = sb.child(r.build(k).key(format!("pr-row-{pr_key}")));
+            sb = sb.section(section);
         }
     }
 
     sb.build(k)
+}
+
+fn filter_chip(
+    k: &Kit,
+    key_id: impl Into<String>,
+    label: String,
+    active: bool,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let c = &k.c;
+    row()
+        .key(key_id.into())
+        .role("button")
+        .label(label.clone())
+        .h(20.0)
+        .px(7.0)
+        .radius(4.0)
+        .center()
+        .fill(if active { c.layer_03 } else { c.layer_01 })
+        .border(
+            0.5,
+            if active {
+                c.border_focus
+            } else {
+                c.border_weak
+            },
+        )
+        .hover(c.hover)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(k.ty.small_medium)
+                .color(if active { c.text_base } else { c.text_muted })
+                .truncate(),
+        )
 }
 
 fn repo_avatar(repo: &str, k: &Kit) -> El {

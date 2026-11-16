@@ -253,6 +253,10 @@ pub struct AppState {
     pub inbox_filter: InboxFilter,
     pub search_mode: SearchMode,
     pub search_edit: TextEdit,
+    pub selected_repo_filter: Option<String>,
+    pub selected_author_filter: Option<String>,
+    pub selected_reviewer_filter: Option<String>,
+    pub collapsed_repo_sections: HashSet<String>,
     pub selected_pr_key: Option<String>,
     pub selected_pr_summary: Option<GitHubPullRequestSummary>,
 
@@ -334,8 +338,8 @@ impl Default for AppState {
             screen,
             sidebar: PaneState::new(280.0).range(220.0, 400.0),
             inspector: PaneState::new(280.0).range(220.0, 420.0),
-            active_tab: WorkspaceTab::Changes,
-            inspector_tab: InspectorTab::Files,
+            active_tab: WorkspaceTab::Overview,
+            inspector_tab: InspectorTab::Reviewers,
             activity_drawer_open: false,
 
             settings,
@@ -368,6 +372,10 @@ impl Default for AppState {
             inbox_filter: InboxFilter::All,
             search_mode: SearchMode::Smart,
             search_edit: TextEdit::new(""),
+            selected_repo_filter: None,
+            selected_author_filter: None,
+            selected_reviewer_filter: None,
+            collapsed_repo_sections: HashSet::new(),
             selected_pr_key: None,
             selected_pr_summary: None,
 
@@ -587,6 +595,8 @@ impl AppState {
             let cache = PullRequestCache::default();
             if let Some(mut cached) =
                 cache.get_fresh_details_if_cached(repo, number, inbox_updated_at)
+                && cached.author != "unknown"
+                && !cached.author.trim().is_empty()
                 && (!cached.diff.is_empty()
                     || cached.changed_files_count == 0
                     || cached.diff_error.is_some())
@@ -1051,6 +1061,28 @@ impl AppState {
                         Ok(list) => {
                             self.inbox_error = None;
                             self.inbox_prs = list;
+                            if let Some(repo) = &self.selected_repo_filter
+                                && !self.inbox_prs.iter().any(|p| &p.repo == repo)
+                            {
+                                self.selected_repo_filter = None;
+                            }
+                            if let Some(author) = &self.selected_author_filter
+                                && !self
+                                    .inbox_prs
+                                    .iter()
+                                    .any(|p| p.author.eq_ignore_ascii_case(author))
+                            {
+                                self.selected_author_filter = None;
+                            }
+                            if let Some(rev) = &self.selected_reviewer_filter
+                                && !self.inbox_prs.iter().any(|p| {
+                                    p.requested_reviewers
+                                        .iter()
+                                        .any(|r| r.eq_ignore_ascii_case(rev))
+                                })
+                            {
+                                self.selected_reviewer_filter = None;
+                            }
                             if self.selected_pr_key.is_none()
                                 && self.active_pr.is_none()
                                 && !self.inbox_prs.is_empty()
@@ -1464,9 +1496,17 @@ impl AppState {
 
     pub fn apply_loaded_pr(
         &mut self,
-        details: GitHubPullRequestDetails,
+        mut details: GitHubPullRequestDetails,
         saved_review: Option<GeneratedReview>,
     ) {
+        if (details.author == "unknown" || details.author.trim().is_empty())
+            && let Some(summary) = &self.selected_pr_summary
+            && summary.repo == details.repo
+            && summary.number == details.pull_request_number
+            && !summary.author.trim().is_empty()
+        {
+            details.author = summary.author.clone();
+        }
         self.request_pr_images(&details.body);
 
         let reuse_existing_diff = self.active_pr.as_ref().is_some_and(|prev| {
@@ -1832,19 +1872,147 @@ impl AppState {
         self.diff.set_annotations(annotations);
     }
 
-    pub fn filtered_prs(&self) -> Vec<&GitHubPullRequestSummary> {
-        let source = self
-            .search_results
-            .as_deref()
-            .unwrap_or(&self.inbox_prs);
-        source
-            .iter()
-            .filter(|pr| match self.inbox_filter {
+    pub fn toggle_repo_section(&mut self, repo: &str) {
+        if !self.collapsed_repo_sections.remove(repo) {
+            self.collapsed_repo_sections.insert(repo.to_string());
+        }
+    }
+
+    pub fn clear_inbox_filters(&mut self) {
+        self.search_results = None;
+        self.search_edit = TextEdit::new("");
+        self.selected_repo_filter = None;
+        self.selected_author_filter = None;
+        self.selected_reviewer_filter = None;
+    }
+
+    pub fn has_active_inbox_filter(&self) -> bool {
+        self.search_results.is_some()
+            || !self.search_edit.text.trim().is_empty()
+            || self.selected_repo_filter.is_some()
+            || self.selected_author_filter.is_some()
+            || self.selected_reviewer_filter.is_some()
+    }
+
+    pub fn matches_search_query(
+        pr: &GitHubPullRequestSummary,
+        query: &str,
+        mode: SearchMode,
+    ) -> bool {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        let num_str = pr.number.to_string();
+        match mode {
+            SearchMode::Smart => {
+                let q_handle = q.strip_prefix('@').unwrap_or(&q);
+                pr.repo.to_ascii_lowercase().contains(&q)
+                    || pr.title.to_ascii_lowercase().contains(&q)
+                    || pr.author.to_ascii_lowercase().contains(q_handle)
+                    || pr.url.to_ascii_lowercase().contains(&q)
+                    || num_str.contains(&q)
+                    || format!("{}#{}", pr.repo, pr.number)
+                        .to_ascii_lowercase()
+                        .contains(&q)
+                    || pr
+                        .requested_reviewers
+                        .iter()
+                        .any(|r| r.to_ascii_lowercase().contains(q_handle))
+            }
+            SearchMode::Repo => pr.repo.to_ascii_lowercase().contains(&q),
+            SearchMode::Author => {
+                let q_author = q.trim_start_matches('@');
+                pr.author.to_ascii_lowercase().contains(q_author)
+            }
+            SearchMode::Title => pr.title.to_ascii_lowercase().contains(&q),
+            SearchMode::ReviewRequested => {
+                let q_rev = q.trim_start_matches('@');
+                if !pr.requested_reviewers.is_empty() {
+                    pr.requested_reviewers
+                        .iter()
+                        .any(|r| r.to_ascii_lowercase().contains(q_rev))
+                } else {
+                    let kind = match pr.review_request_type {
+                        ReviewRequestType::Direct => "direct",
+                        ReviewRequestType::Team => "team",
+                    };
+                    kind.contains(q_rev)
+                }
+            }
+        }
+    }
+
+    /// Returns `(query_matched_prs, direct_count, team_count, fully_filtered_prs)`.
+    /// `query_matched_prs` excludes the repo/author/reviewer chip selection so the chip
+    /// strip keeps showing all available choices even while a chip is selected.
+    pub fn filtered_prs_with_counts(
+        &self,
+    ) -> (
+        Vec<&GitHubPullRequestSummary>,
+        usize,
+        usize,
+        Vec<&GitHubPullRequestSummary>,
+    ) {
+        let trimmed_query = self.search_edit.text.trim();
+        let using_remote_results = !trimmed_query.is_empty() && self.search_results.is_some();
+        let source = if using_remote_results {
+            self.search_results.as_deref().unwrap_or(&self.inbox_prs)
+        } else {
+            &self.inbox_prs
+        };
+
+        let mut query_matched = Vec::with_capacity(source.len());
+        let mut chip_matched = Vec::with_capacity(source.len());
+        let mut direct_count = 0usize;
+        let mut team_count = 0usize;
+
+        for pr in source {
+            if !using_remote_results && !Self::matches_search_query(pr, trimmed_query, self.search_mode)
+            {
+                continue;
+            }
+            query_matched.push(pr);
+
+            if let Some(repo) = &self.selected_repo_filter
+                && &pr.repo != repo
+            {
+                continue;
+            }
+            if let Some(author) = &self.selected_author_filter
+                && !pr.author.eq_ignore_ascii_case(author)
+            {
+                continue;
+            }
+            if let Some(reviewer) = &self.selected_reviewer_filter
+                && !pr
+                    .requested_reviewers
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(reviewer))
+            {
+                continue;
+            }
+
+            match pr.review_request_type {
+                ReviewRequestType::Direct => direct_count += 1,
+                ReviewRequestType::Team => team_count += 1,
+            }
+
+            let matches_inbox_type = match self.inbox_filter {
                 InboxFilter::All => true,
                 InboxFilter::Direct => pr.review_request_type == ReviewRequestType::Direct,
                 InboxFilter::Team => pr.review_request_type == ReviewRequestType::Team,
-            })
-            .collect()
+            };
+            if matches_inbox_type {
+                chip_matched.push(pr);
+            }
+        }
+
+        (query_matched, direct_count, team_count, chip_matched)
+    }
+
+    pub fn filtered_prs(&self) -> Vec<&GitHubPullRequestSummary> {
+        self.filtered_prs_with_counts().3
     }
 
     pub fn persist_settings(&mut self, tx: &mut Tx) {
@@ -2064,6 +2232,7 @@ impl AppState {
                 updated_at: "12m ago".into(),
                 is_draft: false,
                 review_request_type: ReviewRequestType::Direct,
+                requested_reviewers: vec!["tiago".into()],
             },
             GitHubPullRequestSummary {
                 id: "PR_2".into(),
@@ -2075,6 +2244,7 @@ impl AppState {
                 updated_at: "1h ago".into(),
                 is_draft: false,
                 review_request_type: ReviewRequestType::Direct,
+                requested_reviewers: vec!["tiago".into()],
             },
             GitHubPullRequestSummary {
                 id: "PR_3".into(),
@@ -2086,6 +2256,7 @@ impl AppState {
                 updated_at: "3h ago".into(),
                 is_draft: true,
                 review_request_type: ReviewRequestType::Team,
+                requested_reviewers: vec!["core-team".into()],
             },
             GitHubPullRequestSummary {
                 id: "PR_4".into(),
@@ -2097,6 +2268,7 @@ impl AppState {
                 updated_at: "yesterday".into(),
                 is_draft: false,
                 review_request_type: ReviewRequestType::Team,
+                requested_reviewers: vec!["ui-team".into()],
             },
         ];
 
@@ -2514,6 +2686,8 @@ mod tests {
     fn default_state_starts_clean_without_demo_pr() {
         let state = AppState::default();
         assert!(!state.is_headless_scene);
+        assert_eq!(state.active_tab, WorkspaceTab::Overview);
+        assert_eq!(state.inspector_tab, InspectorTab::Reviewers);
         assert!(state.active_pr.is_none());
         assert!(state.selected_pr_key.is_none());
         assert!(state.inbox_error.is_none());
@@ -2652,5 +2826,45 @@ mod tests {
             diff_error: None,
         });
         assert!(state.drain_background(&mut tx));
+    }
+
+    #[test]
+    fn inbox_filters_match_search_modes_and_quick_chips() {
+        let mut state = AppState::default();
+        state.load_demo_scene("overview");
+
+        // Live Repo search without hitting Enter
+        state.search_mode = SearchMode::Repo;
+        state.search_edit = TextEdit::new("opencode");
+        let prs = state.filtered_prs();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].repo, "anomalyco/opencode");
+
+        // Author search strips leading @ cleanly
+        state.search_mode = SearchMode::Author;
+        state.search_edit = TextEdit::new("@fwang");
+        let prs = state.filtered_prs();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 51);
+
+        // Reviewer search matches requested_reviewers
+        state.search_mode = SearchMode::ReviewRequested;
+        state.search_edit = TextEdit::new("ui-team");
+        let prs = state.filtered_prs();
+        assert_eq!(prs.len(), 1);
+        assert_eq!(prs[0].number, 51);
+
+        // Quick repo chip + InboxFilter compose cleanly
+        state.clear_inbox_filters();
+        state.selected_repo_filter = Some("anomalyco/rune".into());
+        let (_, direct, team, all_rune) = state.filtered_prs_with_counts();
+        assert_eq!(all_rune.len(), 3);
+        assert_eq!(direct, 2);
+        assert_eq!(team, 1);
+
+        state.inbox_filter = InboxFilter::Team;
+        let team_rune = state.filtered_prs();
+        assert_eq!(team_rune.len(), 1);
+        assert_eq!(team_rune[0].number, 51);
     }
 }

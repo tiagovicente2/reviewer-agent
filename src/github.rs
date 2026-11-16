@@ -593,6 +593,7 @@ pub fn parse_review_inbox_graphql(raw_json: &str) -> Result<Vec<GitHubPullReques
 
         let mut is_direct = false;
         let mut has_team = false;
+        let mut requested_reviewers = Vec::new();
         if let Some(req_nodes) = node
             .get("reviewRequests")
             .and_then(|r| r.get("nodes"))
@@ -610,13 +611,23 @@ pub fn parse_review_inbox_graphql(raw_json: &str) -> Result<Vec<GitHubPullReques
                     let login = reviewer
                         .get("login")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    if !viewer_login.is_empty() && login == viewer_login {
+                        .unwrap_or("");
+                    if !login.is_empty() && !requested_reviewers.iter().any(|r| r == login) {
+                        requested_reviewers.push(login.to_string());
+                    }
+                    if !viewer_login.is_empty() && login.to_ascii_lowercase() == viewer_login {
                         is_direct = true;
                     }
                 } else if typename == "Team" {
                     has_team = true;
+                    let team = reviewer
+                        .get("slug")
+                        .or_else(|| reviewer.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !team.is_empty() && !requested_reviewers.iter().any(|r| r == team) {
+                        requested_reviewers.push(team.to_string());
+                    }
                 }
             }
         }
@@ -637,6 +648,7 @@ pub fn parse_review_inbox_graphql(raw_json: &str) -> Result<Vec<GitHubPullReques
             updated_at,
             is_draft,
             review_request_type,
+            requested_reviewers,
         });
     }
 
@@ -654,6 +666,11 @@ pub fn search_pull_requests(
 
     if let Some(parsed) = parse_pull_request_query(trimmed) {
         let details = get_pull_request_details(&parsed.repo, parsed.number)?;
+        let requested_reviewers = details
+            .review_requests
+            .iter()
+            .map(|r| r.login.clone())
+            .collect();
         let summary = GitHubPullRequestSummary {
             id: details.pr_key(),
             number: details.pull_request_number,
@@ -664,6 +681,7 @@ pub fn search_pull_requests(
             updated_at: now_iso_timestamp(),
             is_draft: details.is_draft,
             review_request_type: ReviewRequestType::Direct,
+            requested_reviewers,
         };
         let _ = PullRequestCache::default().save_details(&details);
         return Ok(vec![summary]);
@@ -780,6 +798,7 @@ fn search_pull_requests_with_args(args: &[&str]) -> Result<Vec<GitHubPullRequest
             updated_at,
             is_draft,
             review_request_type: ReviewRequestType::Direct,
+            requested_reviewers: Vec::new(),
         });
     }
 
@@ -996,6 +1015,9 @@ query PullRequestFullDetails($owner: String!, $name: String!, $number: Int!) {
     pullRequest(number: $number) {
       number
       title
+      author {
+        login
+      }
       url
       body
       state
@@ -1981,6 +2003,7 @@ mod tests {
               "pullRequest": {
                 "number": 2245,
                 "title": "Fix approval wrapping",
+                "author": { "login": "AugustoBendlin" },
                 "url": "https://github.com/px-center/px-mobile-motorista/pull/2245",
                 "body": "See ![shot](./docs/a.png)",
                 "state": "OPEN",
@@ -2017,6 +2040,7 @@ mod tests {
             sample,
         )
         .unwrap();
+        assert_eq!(details.author, "AugustoBendlin");
         assert_eq!(details.head_sha, "deadbeef1234");
         assert_eq!(details.files.len(), 1);
         assert_eq!(details.review_requests[0].login, "mobile");

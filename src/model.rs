@@ -340,7 +340,7 @@ pub enum InboxFilter {
     Team,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHubPullRequestSummary {
     pub id: String,
@@ -354,6 +354,8 @@ pub struct GitHubPullRequestSummary {
     pub is_draft: bool,
     #[serde(default)]
     pub review_request_type: ReviewRequestType,
+    #[serde(default)]
+    pub requested_reviewers: Vec<String>,
 }
 
 impl GitHubPullRequestSummary {
@@ -388,6 +390,16 @@ impl SearchMode {
             Self::Author => "Author",
             Self::Title => "Title",
             Self::ReviewRequested => "Reviewer",
+        }
+    }
+
+    pub fn placeholder(self) -> &'static str {
+        match self {
+            Self::Smart => "Filter inbox or search URL / repo#123",
+            Self::Repo => "Filter or search repo (e.g. px-painel)",
+            Self::Author => "Filter or search @author",
+            Self::Title => "Filter or search PR title",
+            Self::ReviewRequested => "Filter or search @reviewer",
         }
     }
 }
