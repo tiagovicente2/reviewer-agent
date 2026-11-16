@@ -8,7 +8,7 @@ use rune_theme_opencode::icons;
 
 use crate::model::{GitHubPullRequestReviewThread, ReviewFinding, Tone};
 use crate::policy::is_publishable_finding;
-use crate::state::{paths_match, AppState, InlineComposerTarget, WorkspaceTab};
+use crate::state::{AppState, InlineComposerTarget, WorkspaceTab};
 use crate::view::{mono_small, severity_colors, severity_pill, skeleton_bar};
 
 pub fn loading_view(k: &Kit) -> El {
@@ -237,8 +237,12 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         })
         .on_visible_file(|s: &mut AppState, file_idx: usize| {
             if let Some(f) = s.diff.files().get(file_idx) {
-                let path = f.path().to_string();
-                s.file_tree.select(&path);
+                let path = f.path();
+                if s.active_visible_diff_path.as_deref() != Some(path) {
+                    let owned = path.to_string();
+                    s.file_tree.select(&owned);
+                    s.active_visible_diff_path = Some(owned);
+                }
             }
         })
         .annotation(move |s: &AppState, a: &Annotation| {
@@ -299,16 +303,7 @@ fn render_file_header_actions(k: &Kit, s: &AppState, file_idx: usize) -> El {
         return row();
     };
     let path = file.path().to_string();
-    let finding_count = s
-        .active_review
-        .as_ref()
-        .map(|r| {
-            r.findings
-                .iter()
-                .filter(|f| paths_match(&f.file_path, &path))
-                .count()
-        })
-        .unwrap_or(0);
+    let finding_count = s.diff_file_finding_counts.get(file_idx).copied().unwrap_or(0);
 
     let mut actions = row().gap(6.0).center_y();
     if finding_count > 0 {
@@ -351,10 +346,11 @@ fn render_annotation(k: &Kit, s: &AppState, a: &Annotation) -> El {
     }
 
     if let Some(finding_id) = a.id.strip_prefix("finding:")
+        && let Some(review) = &s.active_review
         && let Some(finding) = s
-            .active_review
-            .as_ref()
-            .and_then(|r| r.findings.iter().find(|f| f.id == finding_id))
+            .finding_idx_by_id
+            .get(finding_id)
+            .and_then(|&idx| review.findings.get(idx))
     {
         return render_finding_card(k, s, finding);
     }

@@ -279,12 +279,27 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
 
     content = content.child(summary_card);
 
-    // 3. Submit Review to GitHub Card
-    let unpublished_actionable = review
-        .findings
-        .iter()
-        .filter(|f| is_publishable_finding(f) && !f.is_published())
-        .count();
+    // 3. Submit Review to GitHub Card (single-pass finding tallies)
+    let mut actionable_count = 0usize;
+    let mut unpublished_actionable = 0usize;
+    let mut critical_high_count = 0usize;
+    let mut published_count = 0usize;
+    for f in &review.findings {
+        let publishable = is_publishable_finding(f);
+        let published = f.is_published();
+        if publishable {
+            actionable_count += 1;
+            if !published {
+                unpublished_actionable += 1;
+            }
+        }
+        if matches!(f.severity, ReviewSeverity::Critical | ReviewSeverity::High) {
+            critical_high_count += 1;
+        }
+        if published {
+            published_count += 1;
+        }
+    }
     let policy = get_review_submission_policy(ReviewSubmissionPolicyInput {
         verdict: Some(review.verdict_recommendation),
         findings: &review.findings,
@@ -433,26 +448,9 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
     // 4. Findings Filter & Cards
     let filter_labels = [
         format!("All ({})", review.findings.len()),
-        format!(
-            "Actionable ({})",
-            review
-                .findings
-                .iter()
-                .filter(|f| is_publishable_finding(f))
-                .count()
-        ),
-        format!(
-            "Critical & High ({})",
-            review
-                .findings
-                .iter()
-                .filter(|f| matches!(f.severity, ReviewSeverity::Critical | ReviewSeverity::High))
-                .count()
-        ),
-        format!(
-            "Published ({})",
-            review.findings.iter().filter(|f| f.is_published()).count()
-        ),
+        format!("Actionable ({actionable_count})"),
+        format!("Critical & High ({critical_high_count})"),
+        format!("Published ({published_count})"),
     ];
     let selected_filter = match s.finding_filter {
         FindingFilter::All => Some(0),

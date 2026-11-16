@@ -1,8 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -102,14 +105,44 @@ pub fn legacy_electron_data_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DataDirCacheKey {
+    xdg_config: Option<OsString>,
+    xdg_data: Option<OsString>,
+    home: Option<OsString>,
+}
+
+static DATA_DIR_CACHE: OnceLock<Mutex<Option<(DataDirCacheKey, PathBuf)>>> = OnceLock::new();
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub fn data_dir() -> PathBuf {
-    let primary = config_dir();
-    for legacy in legacy_electron_data_dirs() {
-        if legacy != primary && legacy.join("generated-reviews.json").is_file() {
-            return legacy;
+    let key = DataDirCacheKey {
+        xdg_config: env::var_os("XDG_CONFIG_HOME"),
+        xdg_data: env::var_os("XDG_DATA_HOME"),
+        home: env::var_os("HOME"),
+    };
+    let cache = DATA_DIR_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_key, cached_dir)) = guard.as_ref()
+            && *cached_key == key
+        {
+            return cached_dir.clone();
         }
     }
-    primary
+
+    let primary = config_dir();
+    let mut resolved = primary.clone();
+    for legacy in legacy_electron_data_dirs() {
+        if legacy != primary && legacy.join("generated-reviews.json").is_file() {
+            resolved = legacy;
+            break;
+        }
+    }
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((key, resolved.clone()));
+    resolved
 }
 
 pub fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -117,16 +150,24 @@ pub fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create directory `{}`: {e}", parent.display()))?;
     }
-    let tmp = path.with_extension("tmp");
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data");
+    let tmp = path.with_file_name(format!(".{base_name}.{pid}.{seq}.tmp"));
     fs::write(&tmp, content)
         .map_err(|e| format!("Failed to write temp file `{}`: {e}", tmp.display()))?;
     if let Err(err) = fs::rename(&tmp, path) {
         if cfg!(windows) && path.exists() {
             let _ = fs::remove_file(path);
             fs::rename(&tmp, path).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
                 format!("Failed to rename temp file to `{}`: {e}", path.display())
             })?;
         } else {
+            let _ = fs::remove_file(&tmp);
             return Err(format!(
                 "Failed to rename temp file to `{}`: {err}",
                 path.display()
@@ -393,6 +434,108 @@ fn review_store_mem() -> &'static Mutex<HashMap<PathBuf, HashMap<String, StoredR
     REVIEW_STORE_MEM.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[derive(Default)]
+struct PersistQueueState {
+    pr_paths: HashSet<PathBuf>,
+    review_paths: HashSet<PathBuf>,
+    settings_jobs: Vec<(PathBuf, AppSettings)>,
+}
+
+static PERSIST_QUEUE: OnceLock<(Mutex<PersistQueueState>, Condvar)> = OnceLock::new();
+static PERSIST_WORKER: OnceLock<()> = OnceLock::new();
+
+fn persist_queue() -> &'static (Mutex<PersistQueueState>, Condvar) {
+    PERSIST_QUEUE.get_or_init(|| (Mutex::new(PersistQueueState::default()), Condvar::new()))
+}
+
+fn ensure_persist_worker() {
+    PERSIST_WORKER.get_or_init(|| {
+        let _ = thread::Builder::new()
+            .name("reviewer-persist".to_string())
+            .spawn(|| {
+                let (lock, cvar) = persist_queue();
+                loop {
+                    let (pr_paths, review_paths, settings_jobs) = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.pr_paths.is_empty()
+                            && guard.review_paths.is_empty()
+                            && guard.settings_jobs.is_empty()
+                        {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        // Coalesce burst mutations briefly before serializing
+                        let (mut g, _) = cvar
+                            .wait_timeout(guard, Duration::from_millis(15))
+                            .unwrap_or_else(|e| e.into_inner());
+                        let prs: Vec<PathBuf> = g.pr_paths.drain().collect();
+                        let revs: Vec<PathBuf> = g.review_paths.drain().collect();
+                        let sets = std::mem::take(&mut g.settings_jobs);
+                        (prs, revs, sets)
+                    };
+
+                    for path in pr_paths {
+                        let snapshot = {
+                            let guard = pr_cache_mem().lock().unwrap_or_else(|e| e.into_inner());
+                            guard.get(&path).cloned()
+                        };
+                        if let Some(file) = snapshot
+                            && let Ok(json) = serde_json::to_string(&file)
+                        {
+                            let _ = write_atomic(&path, &format!("{json}\n"));
+                        }
+                    }
+
+                    for path in review_paths {
+                        let snapshot = {
+                            let guard =
+                                review_store_mem().lock().unwrap_or_else(|e| e.into_inner());
+                            guard.get(&path).cloned()
+                        };
+                        if let Some(map) = snapshot
+                            && let Ok(json) = serde_json::to_string(&map)
+                        {
+                            let _ = write_atomic(&path, &format!("{json}\n"));
+                        }
+                    }
+
+                    // Only persist the latest settings per path
+                    let mut latest_settings: HashMap<PathBuf, AppSettings> = HashMap::new();
+                    for (path, settings) in settings_jobs {
+                        latest_settings.insert(path, settings);
+                    }
+                    for (path, settings) in latest_settings {
+                        let _ = save_app_settings_to(&path, &settings);
+                    }
+                }
+            });
+    });
+}
+
+fn schedule_pr_cache_flush(path: PathBuf) {
+    ensure_persist_worker();
+    let (lock, cvar) = persist_queue();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.pr_paths.insert(path);
+    cvar.notify_all();
+}
+
+fn schedule_review_store_flush(path: PathBuf) {
+    ensure_persist_worker();
+    let (lock, cvar) = persist_queue();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.review_paths.insert(path);
+    cvar.notify_all();
+}
+
+pub fn save_app_settings_async(settings: AppSettings) {
+    ensure_persist_worker();
+    let path = settings_path();
+    let (lock, cvar) = persist_queue();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.settings_jobs.push((path, settings));
+    cvar.notify_all();
+}
+
 pub fn is_corrupted_protocol_review(review: &GeneratedReview) -> bool {
     if !review.findings.is_empty() {
         return false;
@@ -441,6 +584,14 @@ impl PullRequestCache {
     }
 
     fn with_cache<R>(&self, f: impl FnOnce(&PullRequestCacheFile) -> R) -> R {
+        let mut guard = pr_cache_mem().lock().unwrap_or_else(|e| e.into_inner());
+        let file = guard
+            .entry(self.path.clone())
+            .or_insert_with(|| load_pr_cache_from_disk(&self.path));
+        f(file)
+    }
+
+    fn with_cache_mut<R>(&self, f: impl FnOnce(&mut PullRequestCacheFile) -> R) -> R {
         let mut guard = pr_cache_mem().lock().unwrap_or_else(|e| e.into_inner());
         let file = guard
             .entry(self.path.clone())
@@ -503,33 +654,43 @@ impl PullRequestCache {
     }
 
     pub fn save_details(&self, details: &GitHubPullRequestDetails) -> Result<(), String> {
-        let mut file = self.load();
         let key = details.pr_key();
         let mut stored_details = details.clone();
-        if !stored_details.diff.is_empty() {
+        let diff_entry = if !stored_details.diff.is_empty() {
             let diff_key = stored_details.head_key();
-            file.diffs.insert(
+            let diff_str = std::mem::take(&mut stored_details.diff);
+            Some((
                 diff_key,
                 CachedDiffEntry {
                     repo: stored_details.repo.clone(),
                     pull_request_number: stored_details.pull_request_number,
                     head_sha: stored_details.head_sha.clone(),
-                    diff: stored_details.diff.clone(),
+                    diff: diff_str,
+                    updated_at: now_iso_timestamp(),
+                },
+            ))
+        } else {
+            None
+        };
+
+        self.with_cache_mut(|file| {
+            if let Some((diff_key, entry)) = diff_entry {
+                file.diffs.insert(diff_key, entry);
+                prune_map_by_updated_at(&mut file.diffs, MAX_CACHED_DIFFS, |e| &e.updated_at);
+            }
+            file.details.insert(
+                key,
+                CachedDetailsEntry {
+                    repo: stored_details.repo.clone(),
+                    pull_request_number: stored_details.pull_request_number,
+                    details: stored_details,
                     updated_at: now_iso_timestamp(),
                 },
             );
-            stored_details.diff = String::new();
-        }
-        file.details.insert(
-            key,
-            CachedDetailsEntry {
-                repo: stored_details.repo.clone(),
-                pull_request_number: stored_details.pull_request_number,
-                details: stored_details,
-                updated_at: now_iso_timestamp(),
-            },
-        );
-        self.save(file)
+            prune_map_by_updated_at(&mut file.details, MAX_CACHED_DETAILS, |e| &e.updated_at);
+        });
+        schedule_pr_cache_flush(self.path.clone());
+        Ok(())
     }
 
     pub fn get_diff(&self, repo: &str, pull_request_number: u64, head_sha: &str) -> Option<String> {
@@ -618,13 +779,24 @@ impl ReviewStore {
         f(map)
     }
 
+    fn with_map_mut<R>(&self, f: impl FnOnce(&mut HashMap<String, StoredReviewRecord>) -> R) -> R {
+        let mut guard = review_store_mem().lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.entry(self.path.clone()).or_insert_with(|| {
+            let Ok(raw) = fs::read_to_string(&self.path) else {
+                return HashMap::new();
+            };
+            serde_json::from_str::<HashMap<String, StoredReviewRecord>>(&raw).unwrap_or_default()
+        });
+        f(map)
+    }
+
     pub fn load(&self) -> HashMap<String, StoredReviewRecord> {
         self.with_map(Clone::clone)
     }
 
     pub fn save(&self, mut map: HashMap<String, StoredReviewRecord>) -> Result<(), String> {
         prune_map_by_updated_at(&mut map, MAX_SAVED_REVIEWS, |e| &e.updated_at);
-        let json = serde_json::to_string_pretty(&map)
+        let json = serde_json::to_string(&map)
             .map_err(|e| format!("Failed to serialize reviews store: {e}"))?;
         {
             let mut guard = review_store_mem().lock().unwrap_or_else(|e| e.into_inner());
@@ -671,19 +843,20 @@ impl ReviewStore {
         if is_corrupted_protocol_review(review) {
             return Ok(());
         }
-        let mut map = self.load();
         let key = format!("{repo}#{pull_request_number}:{head_sha}");
-        map.insert(
-            key,
-            StoredReviewRecord {
-                repo: repo.to_string(),
-                pull_request_number,
-                head_sha: head_sha.to_string(),
-                review: review.clone(),
-                updated_at: now_iso_timestamp(),
-            },
-        );
-        self.save(map)
+        let record = StoredReviewRecord {
+            repo: repo.to_string(),
+            pull_request_number,
+            head_sha: head_sha.to_string(),
+            review: review.clone(),
+            updated_at: now_iso_timestamp(),
+        };
+        self.with_map_mut(|map| {
+            map.insert(key, record);
+            prune_map_by_updated_at(map, MAX_SAVED_REVIEWS, |e| &e.updated_at);
+        });
+        schedule_review_store_flush(self.path.clone());
+        Ok(())
     }
 
     pub fn clear(&self) -> Result<(), String> {

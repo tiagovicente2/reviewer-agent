@@ -6,11 +6,11 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::agent::{list_agent_availability, list_available_models};
-use crate::github::check_auth_status;
+use crate::agent::{list_agent_availability, list_available_models_refresh};
+use crate::github::check_auth_status_uncached;
 use crate::model::{CodeAgent, ColorMode, ReviewLanguage, Tone};
 use crate::state::{ActiveModal, AppState, BackgroundMsg, Screen};
-use crate::storage::save_app_settings;
+use crate::storage::save_app_settings_async;
 use crate::view::{mono_small, scroll_y};
 
 pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
@@ -70,7 +70,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                 2 => ColorMode::Dark,
                 _ => ColorMode::System,
             };
-            let _ = save_app_settings(&s.settings);
+            save_app_settings_async(s.settings.clone());
         })
         .build(k)
         .key("settings-color-mode");
@@ -265,7 +265,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                     s.models_loading = true;
                     s.spawn_bg(move |tx, waker| {
                         let agents = list_agent_availability();
-                        let models = list_available_models(active);
+                        let models = list_available_models_refresh(active);
                         let _ = tx.send(BackgroundMsg::AgentStatusRefreshed {
                             agents,
                             models,
@@ -330,7 +330,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                 .hover(c.hover)
                 .on_press(move |s: &mut AppState| {
                     s.settings.review_language = lang;
-                    let _ = save_app_settings(&s.settings);
+                    save_app_settings_async(s.settings.clone());
                 })
                 .child(
                     text(format!("{} ({})", lang.label(), lang.as_str()))
@@ -488,7 +488,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                                     if idx < s.settings.custom_instructions.len() {
                                         s.settings.custom_instructions.remove(idx);
                                         s.sync_selected_instruction();
-                                        let _ = save_app_settings(&s.settings);
+                                        save_app_settings_async(s.settings.clone());
                                     }
                                 })
                                 .build(k)
@@ -591,7 +591,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                                     .on_press(|s: &mut AppState| {
                                         s.auth_loading = true;
                                         s.spawn_bg(|tx, waker| {
-                                            let auth = check_auth_status();
+                                            let auth = check_auth_status_uncached();
                                             let _ = tx.send(BackgroundMsg::AuthChecked(auth));
                                             if let Some(w) = waker {
                                                 w();

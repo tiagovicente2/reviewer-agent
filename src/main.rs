@@ -44,8 +44,7 @@ fn setup(s: &mut AppState, waker: Waker) {
 }
 
 fn poll(s: &mut AppState, _elapsed: f64, tx: &mut Tx) -> bool {
-    s.drain_background(tx);
-    false
+    s.drain_background(tx)
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {

@@ -6,7 +6,7 @@ use rune_kit::{
 use crate::model::{CustomInstruction, ReviewSubmitEvent};
 use crate::policy::is_publishable_finding;
 use crate::state::{ActiveModal, AppState, Screen};
-use crate::storage::save_app_settings;
+use crate::storage::save_app_settings_async;
 use crate::view::{mono_small, scroll_y};
 
 pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
@@ -256,7 +256,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                     s.selected_instruction_id = Some(new_id);
                                 }
                                 s.sync_selected_instruction();
-                                let _ = save_app_settings(&s.settings);
+                                save_app_settings_async(s.settings.clone());
                                 s.modal = ActiveModal::None;
                             })
                             .build(k)

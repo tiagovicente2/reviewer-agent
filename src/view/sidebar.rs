@@ -63,16 +63,27 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         mode_pills = mode_pills.child(pill);
     }
 
-    // 2. Inbox filter segmented control (All / Direct / Team)
+    // 2. Inbox filter segmented control (All / Direct / Team) — single-pass count & filter
     let source_prs = s.search_results.as_deref().unwrap_or(&s.inbox_prs);
-    let direct_count = source_prs
-        .iter()
-        .filter(|p| p.review_request_type == ReviewRequestType::Direct)
-        .count();
-    let team_count = source_prs
-        .iter()
-        .filter(|p| p.review_request_type == ReviewRequestType::Team)
-        .count();
+    let mut direct_count = 0usize;
+    let mut team_count = 0usize;
+    let mut prs = Vec::with_capacity(source_prs.len());
+    for pr in source_prs {
+        match pr.review_request_type {
+            ReviewRequestType::Direct => {
+                direct_count += 1;
+                if matches!(s.inbox_filter, InboxFilter::All | InboxFilter::Direct) {
+                    prs.push(pr);
+                }
+            }
+            ReviewRequestType::Team => {
+                team_count += 1;
+                if matches!(s.inbox_filter, InboxFilter::All | InboxFilter::Team) {
+                    prs.push(pr);
+                }
+            }
+        }
+    }
 
     let seg_labels = [
         format!("All ({})", source_prs.len()),
@@ -120,7 +131,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                         .color(c.text_base),
                 )
                 .child(
-                    Badge::new(format!("{}", s.filtered_prs().len()))
+                    Badge::new(format!("{}", prs.len()))
                         .variant(BadgeVariant::Subtle)
                         .build(k),
                 ),
@@ -258,7 +269,6 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .header(header_block)
         .footer(footer_bar);
 
-    let prs = s.filtered_prs();
     if prs.is_empty() {
         if s.inbox_loading || s.search_loading {
             let mut skeleton = col()

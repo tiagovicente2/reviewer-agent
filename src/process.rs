@@ -1,9 +1,10 @@
 use std::env;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,7 +36,38 @@ fn path_separator() -> char {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct PathCacheKey {
+    path: Option<OsString>,
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+}
+
+static PATH_CACHE: OnceLock<Mutex<Option<(PathCacheKey, String)>>> = OnceLock::new();
+
 pub fn build_command_path() -> String {
+    let key = PathCacheKey {
+        path: env::var_os("PATH"),
+        home: env::var_os("HOME"),
+        userprofile: env::var_os("USERPROFILE"),
+    };
+    let cache = PATH_CACHE.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_key, cached_val)) = guard.as_ref()
+            && *cached_key == key
+        {
+            return cached_val.clone();
+        }
+    }
+
+    let computed = compute_command_path();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((key, computed.clone()));
+    computed
+}
+
+fn compute_command_path() -> String {
     let home = home_dir();
     let sep = path_separator();
     let current = env::var("PATH").unwrap_or_default();
@@ -127,6 +159,26 @@ pub fn run_command(
     run_command_streaming_inner(program, args, stdin_input, extra_env, timeout, None, false, |_| {})
 }
 
+pub fn run_command_cancellable(
+    program: &str,
+    args: &[&str],
+    stdin_input: Option<&str>,
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<CommandResult, String> {
+    run_command_streaming_inner(
+        program,
+        args,
+        stdin_input,
+        extra_env,
+        timeout,
+        cancel,
+        false,
+        |_| {},
+    )
+}
+
 pub fn run_command_streaming<F>(
     program: &str,
     args: &[&str],
@@ -174,6 +226,45 @@ where
         stream_stderr,
         on_line,
     )
+}
+
+enum StreamSignal {
+    Line(String),
+    OutDone,
+    ErrDone,
+}
+
+fn wait_for_child_exit(
+    child: &mut Child,
+    program: &str,
+    start: Instant,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<i32, String> {
+    let mut backoff_ms = 1u64;
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Command cancelled.".to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.code().unwrap_or(-1)),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "`{program}` timed out after {}s.",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(16);
+            }
+            Err(err) => return Err(format!("Failed waiting for `{program}`: {err}")),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -228,50 +319,72 @@ where
         .take()
         .ok_or_else(|| format!("Failed to capture stderr from `{program}`"))?;
 
-    let (tx_out, rx_out) = mpsc::channel::<String>();
-    let tx_err_stream = if stream_stderr {
-        Some(tx_out.clone())
-    } else {
-        None
-    };
-
-    let out_handle = thread::spawn(move || read_lines_to_channel(stdout, Some(tx_out)));
-    let err_handle = thread::spawn(move || read_lines_to_channel(stderr, tx_err_stream));
+    let (tx, rx) = mpsc::channel::<StreamSignal>();
+    let tx_out = tx.clone();
+    let out_handle = thread::spawn(move || {
+        let out = read_lines_to_channel(stdout, Some(&tx_out));
+        let _ = tx_out.send(StreamSignal::OutDone);
+        out
+    });
+    let tx_err = tx.clone();
+    let err_handle = thread::spawn(move || {
+        let out = read_lines_to_channel(stderr, stream_stderr.then_some(&tx_err));
+        let _ = tx_err.send(StreamSignal::ErrDone);
+        out
+    });
+    drop(tx);
 
     let start = Instant::now();
-    let exit_code = loop {
-        while let Ok(chunk) = rx_out.try_recv() {
-            on_line(&chunk);
-        }
-
+    let mut out_done = false;
+    let mut err_done = false;
+    while !(out_done && err_done) {
         if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             let _ = child.kill();
             let _ = child.wait();
             return Err("Command cancelled.".to_string());
         }
 
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(-1),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "`{program}` timed out after {}s.",
-                        timeout.as_secs()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(16));
-            }
-            Err(err) => return Err(format!("Failed waiting for `{program}`: {err}")),
+        let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "`{program}` timed out after {}s.",
+                timeout.as_secs()
+            ));
+        };
+
+        let wait_for = if cancel.is_some() {
+            remaining.min(Duration::from_millis(25))
+        } else {
+            remaining
+        };
+
+        match rx.recv_timeout(wait_for) {
+            Ok(StreamSignal::Line(chunk)) => on_line(&chunk),
+            Ok(StreamSignal::OutDone) => out_done = true,
+            Ok(StreamSignal::ErrDone) => err_done = true,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-    };
+
+        while let Ok(sig) = rx.try_recv() {
+            match sig {
+                StreamSignal::Line(chunk) => on_line(&chunk),
+                StreamSignal::OutDone => out_done = true,
+                StreamSignal::ErrDone => err_done = true,
+            }
+        }
+    }
+
+    let exit_code = wait_for_child_exit(&mut child, program, start, timeout, cancel)?;
 
     let stdout_str = out_handle.join().unwrap_or_default();
     let stderr_str = err_handle.join().unwrap_or_default();
 
-    while let Ok(chunk) = rx_out.try_recv() {
-        on_line(&chunk);
+    while let Ok(sig) = rx.try_recv() {
+        if let StreamSignal::Line(chunk) = sig {
+            on_line(&chunk);
+        }
     }
 
     Ok(CommandResult {
@@ -281,7 +394,7 @@ where
     })
 }
 
-fn read_lines_to_channel<R: Read>(reader: R, tx: Option<mpsc::Sender<String>>) -> String {
+fn read_lines_to_channel<R: Read>(reader: R, tx: Option<&mpsc::Sender<StreamSignal>>) -> String {
     let mut full = String::new();
     let mut buf = BufReader::new(reader);
     let mut line = String::new();
@@ -291,8 +404,8 @@ fn read_lines_to_channel<R: Read>(reader: R, tx: Option<mpsc::Sender<String>>) -
             Ok(0) => break,
             Ok(_) => {
                 full.push_str(&line);
-                if let Some(sender) = &tx {
-                    let _ = sender.send(line.clone());
+                if let Some(sender) = tx {
+                    let _ = sender.send(StreamSignal::Line(line.clone()));
                 }
             }
             Err(_) => break,
@@ -331,37 +444,49 @@ pub fn run_command_bytes(
         .take()
         .ok_or_else(|| format!("Failed to capture stderr from `{program}`"))?;
 
+    let (tx_done, rx_done) = mpsc::channel::<()>();
+    let tx_out_done = tx_done.clone();
     let out_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         let mut reader = BufReader::new(stdout);
         let _ = reader.read_to_end(&mut buf);
+        let _ = tx_out_done.send(());
         buf
     });
     let err_handle = thread::spawn(move || {
         let mut full = String::new();
         let mut reader = BufReader::new(stderr);
         let _ = reader.read_to_string(&mut full);
+        let _ = tx_done.send(());
         full
     });
 
     let start = Instant::now();
-    let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(-1),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!(
-                        "`{program}` timed out after {}s.",
-                        timeout.as_secs()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(16));
+    let mut done_count = 0usize;
+    while done_count < 2 {
+        let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "`{program}` timed out after {}s.",
+                timeout.as_secs()
+            ));
+        };
+        match rx_done.recv_timeout(remaining) {
+            Ok(()) => done_count += 1,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "`{program}` timed out after {}s.",
+                    timeout.as_secs()
+                ));
             }
-            Err(err) => return Err(format!("Failed waiting for `{program}`: {err}")),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-    };
+    }
+
+    let exit_code = wait_for_child_exit(&mut child, program, start, timeout, None)?;
 
     let stdout_bytes = out_handle.join().unwrap_or_default();
     let stderr_str = err_handle.join().unwrap_or_default();

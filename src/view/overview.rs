@@ -4,7 +4,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::state::{AppState, WorkspaceTab, paths_match};
+use crate::state::{AppState, WorkspaceTab};
 use crate::view::{mono_small, scroll_y, severity_pill, skeleton_bar, verdict_pill};
 
 pub fn loading_view(k: &Kit) -> El {
@@ -234,13 +234,14 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 ),
         )
         .child({
-            let imgs = s.loaded_images.clone();
-            Markdown::new(body_md)
-                .selectable(true)
-                .scroll_wide(true)
-                .images(move |src| imgs.get(src).cloned())
-                .build(k)
-                .key(format!("overview-md-{}", pr.pr_key()))
+            let mut md = Markdown::new(body_md).selectable(true).scroll_wide(true);
+            let has_images = !s.loaded_images.is_empty()
+                && (body_md.contains("![") || body_md.contains("<img"));
+            if has_images {
+                let imgs = s.loaded_images.clone();
+                md = md.images(move |src| imgs.get(src).cloned());
+            }
+            md.build(k).key(format!("overview-md-{}", pr.pr_key()))
         });
 
     content = content.child(description_card);
@@ -249,16 +250,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     let mut files_list = col().w_full().gap(4.0);
     for (idx, f) in pr.files.iter().enumerate() {
         let path = f.path.clone();
-        let finding_count = s
-            .active_review
-            .as_ref()
-            .map(|r| {
-                r.findings
-                    .iter()
-                    .filter(|finding| paths_match(&finding.file_path, &path))
-                    .count()
-            })
-            .unwrap_or(0);
+        let finding_count = s.pr_file_finding_counts.get(idx).copied().unwrap_or(0);
 
         let file_row = row()
             .key(format!("overview-file-{idx}"))

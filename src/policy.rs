@@ -1,6 +1,6 @@
 //! Review publication deduplication, thread reconciliation, and submission policy enforcement.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::model::{
     GitHubPullRequestDetails, GitHubPullRequestReview, GitHubPullRequestReviewThread,
@@ -119,6 +119,30 @@ pub fn reconcile_published_findings(
     threads: &[GitHubPullRequestReviewThread],
 ) -> Vec<ReviewFinding> {
     let mut out = findings.to_vec();
+    if threads.is_empty() || out.iter().all(|f| f.is_published()) {
+        return out;
+    }
+
+    let mut thread_comment_meta: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for thread in threads {
+        let Some(path) = thread.path.as_deref() else {
+            continue;
+        };
+        let Some(line) = thread.line else {
+            continue;
+        };
+        for comment in &thread.comments {
+            let key = get_review_comment_key(path, line, &comment.body);
+            thread_comment_meta
+                .entry(key)
+                .or_insert_with(|| (comment.created_at.clone(), comment.url.clone()));
+        }
+    }
+
+    if thread_comment_meta.is_empty() {
+        return out;
+    }
+
     for finding in &mut out {
         if finding.is_published() {
             continue;
@@ -130,36 +154,22 @@ pub fn reconcile_published_findings(
         let formatted = format_finding_comment_body(finding);
         let raw_body = sanitize_review_text(finding.comment_body());
 
-        let start_key_fmt = get_review_comment_key(&finding.file_path, line_start, &formatted);
-        let end_key_fmt = get_review_comment_key(&finding.file_path, target_line, &formatted);
-        let start_key_raw = get_review_comment_key(&finding.file_path, line_start, &raw_body);
-        let end_key_raw = get_review_comment_key(&finding.file_path, target_line, &raw_body);
+        let candidates = [
+            get_review_comment_key(&finding.file_path, line_start, &formatted),
+            get_review_comment_key(&finding.file_path, target_line, &formatted),
+            get_review_comment_key(&finding.file_path, line_start, &raw_body),
+            get_review_comment_key(&finding.file_path, target_line, &raw_body),
+        ];
 
-        for thread in threads {
-            let Some(path) = thread.path.as_deref() else {
-                continue;
-            };
-            let Some(line) = thread.line else {
-                continue;
-            };
-            for comment in &thread.comments {
-                let thread_key = get_review_comment_key(path, line, &comment.body);
-                if thread_key == start_key_fmt
-                    || thread_key == end_key_fmt
-                    || thread_key == start_key_raw
-                    || thread_key == end_key_raw
-                {
-                    finding.publication = Some(ReviewFindingPublication {
-                        state: "published".to_owned(),
-                        published_at: comment.created_at.clone(),
-                        comment_url: comment.url.clone(),
-                    });
-                    break;
-                }
-            }
-            if finding.is_published() {
-                break;
-            }
+        if let Some((created_at, url)) = candidates
+            .iter()
+            .find_map(|key| thread_comment_meta.get(key))
+        {
+            finding.publication = Some(ReviewFindingPublication {
+                state: "published".to_owned(),
+                published_at: created_at.clone(),
+                comment_url: url.clone(),
+            });
         }
     }
     out

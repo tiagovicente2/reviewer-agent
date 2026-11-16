@@ -4,10 +4,10 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::github::check_auth_status;
+use crate::github::check_auth_status_uncached;
 use crate::model::{CodeAgent, ColorMode, ReviewLanguage, Tone};
 use crate::state::{AppState, BackgroundMsg, Screen};
-use crate::storage::save_app_settings;
+use crate::storage::save_app_settings_async;
 use crate::view::mono_small;
 
 pub fn view(s: &AppState, k: &Kit) -> El {
@@ -191,7 +191,7 @@ fn render_github_step(s: &AppState, k: &Kit) -> El {
                             .on_press(|s: &mut AppState| {
                                 s.auth_loading = true;
                                 s.spawn_bg(|tx, waker| {
-                                    let auth = check_auth_status();
+                                    let auth = check_auth_status_uncached();
                                     let _ = tx.send(BackgroundMsg::AuthChecked(auth));
                                     if let Some(w) = waker {
                                         w();
@@ -422,7 +422,7 @@ fn render_preferences_step(s: &AppState, k: &Kit) -> El {
 
 fn finish_onboarding(s: &mut AppState, tx: &mut Tx) {
     s.settings.onboarding_complete = true;
-    let _ = save_app_settings(&s.settings);
+    save_app_settings_async(s.settings.clone());
     s.screen = Screen::Workspace;
     s.push_toast(
         Tone::Success,

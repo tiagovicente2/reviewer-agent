@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -18,6 +20,25 @@ use crate::storage::{now_iso_timestamp, ReviewStore};
 
 pub const MAX_PROMPT_DIFF_CHARS: usize = 180_000;
 const REVIEW_TIMEOUT_SECS: u64 = 600;
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(600);
+
+static MODEL_CACHE: OnceLock<Mutex<HashMap<CodeAgent, (Instant, ModelListResult)>>> =
+    OnceLock::new();
+
+fn model_cache() -> &'static Mutex<HashMap<CodeAgent, (Instant, ModelListResult)>> {
+    MODEL_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn cached_models_if_fresh(agent: CodeAgent) -> Option<ModelListResult> {
+    let guard = model_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(&agent).and_then(|(at, res)| {
+        if at.elapsed() < MODEL_CACHE_TTL {
+            Some(res.clone())
+        } else {
+            None
+        }
+    })
+}
 
 pub fn list_agent_availability() -> Vec<AgentAvailability> {
     CodeAgent::ALL.into_iter().map(check_agent).collect()
@@ -127,8 +148,12 @@ pub fn default_model_for_agent(agent: CodeAgent) -> &'static str {
 }
 
 pub fn list_available_models_preview(agent: CodeAgent) -> ModelListResult {
+    if let Some(cached) = cached_models_if_fresh(agent) {
+        return cached;
+    }
+
     match agent {
-        CodeAgent::Claude => list_available_models(CodeAgent::Claude),
+        CodeAgent::Claude => list_available_models_uncached(CodeAgent::Claude),
         CodeAgent::Pi => {
             let mut models = Vec::new();
             let pi_settings = home_dir().join(".pi/agent/settings.json");
@@ -166,11 +191,41 @@ pub fn list_available_models_preview(agent: CodeAgent) -> ModelListResult {
             }],
             warning: None,
         },
-        CodeAgent::Codex => list_available_models(CodeAgent::Codex),
+        CodeAgent::Codex => ModelListResult {
+            models: [
+                ("gpt-reserve", "GPT-Reserve (gpt-reserve)"),
+                ("gpt-5.3-codex", "GPT-5.3 Codex (gpt-5.3-codex)"),
+                ("gpt-5.2-codex", "GPT-5.2 Codex (gpt-5.2-codex)"),
+                ("o3", "o3 (o3)"),
+                ("o4-mini", "o4-mini (o4-mini)"),
+            ]
+            .into_iter()
+            .map(|(id, label)| ModelOption {
+                id: id.to_string(),
+                label: label.to_string(),
+                provider: Some("openai".into()),
+            })
+            .collect(),
+            warning: None,
+        },
     }
 }
 
 pub fn list_available_models(agent: CodeAgent) -> ModelListResult {
+    if let Some(cached) = cached_models_if_fresh(agent) {
+        return cached;
+    }
+    list_available_models_refresh(agent)
+}
+
+pub fn list_available_models_refresh(agent: CodeAgent) -> ModelListResult {
+    let result = list_available_models_uncached(agent);
+    let mut guard = model_cache().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(agent, (Instant::now(), result.clone()));
+    result
+}
+
+fn list_available_models_uncached(agent: CodeAgent) -> ModelListResult {
     match agent {
         CodeAgent::Claude => ModelListResult {
             models: vec![
@@ -381,17 +436,19 @@ pub fn build_system_prompt(
 }
 
 pub fn build_user_prompt(details: &GitHubPullRequestDetails) -> (String, bool) {
-    let mut diff_text = details.diff.clone();
-    let mut truncated = false;
-    if diff_text.len() > MAX_PROMPT_DIFF_CHARS {
+    let truncated = details.diff.len() > MAX_PROMPT_DIFF_CHARS;
+    let diff_text = if truncated {
         let mut cut = MAX_PROMPT_DIFF_CHARS;
-        while !diff_text.is_char_boundary(cut) {
+        while !details.diff.is_char_boundary(cut) {
             cut -= 1;
         }
-        diff_text.truncate(cut);
-        diff_text.push_str("\n\n... [Diff truncated due to size limit] ...");
-        truncated = true;
-    }
+        let mut out = String::with_capacity(cut + 48);
+        out.push_str(&details.diff[..cut]);
+        out.push_str("\n\n... [Diff truncated due to size limit] ...");
+        out
+    } else {
+        details.diff.clone()
+    };
 
     let file_list = if details.files.is_empty() {
         "None listed".to_string()
@@ -533,6 +590,7 @@ where
     let mut accumulated_text = String::new();
     let mut fallback_final_text: Option<String> = None;
     let mut emitted_line_buffer = String::new();
+    let mut emitted_cursor = 0usize;
     let mut last_status: Option<String> = None;
     let mut protocol_error: Option<String> = None;
 
@@ -555,12 +613,19 @@ where
                         accumulated_text.push_str(&delta);
                         emitted_line_buffer.push_str(&delta);
 
-                        while let Some(nl_pos) = emitted_line_buffer.find('\n') {
-                            let complete_line = emitted_line_buffer[..nl_pos].trim().to_string();
-                            emitted_line_buffer.drain(..=nl_pos);
-                            if let Some(entry) = parse_ndjson_transcript_line(&complete_line) {
+                        while let Some(rel_nl) = emitted_line_buffer[emitted_cursor..].find('\n') {
+                            let nl_pos = emitted_cursor + rel_nl;
+                            let complete_line = emitted_line_buffer[emitted_cursor..nl_pos].trim();
+                            if !complete_line.is_empty()
+                                && let Some(entry) = parse_ndjson_transcript_line(complete_line)
+                            {
                                 on_progress(entry, &accumulated_text);
                             }
+                            emitted_cursor = nl_pos + 1;
+                        }
+                        if emitted_cursor >= 4096 {
+                            emitted_line_buffer.drain(..emitted_cursor);
+                            emitted_cursor = 0;
                         }
                     }
                     AgentStreamEvent::FinalText(text) => {
@@ -590,8 +655,9 @@ where
         },
     )?;
 
-    if !emitted_line_buffer.trim().is_empty()
-        && let Some(entry) = parse_ndjson_transcript_line(emitted_line_buffer.trim())
+    let remaining = emitted_line_buffer[emitted_cursor..].trim();
+    if !remaining.is_empty()
+        && let Some(entry) = parse_ndjson_transcript_line(remaining)
     {
         on_progress(entry, &accumulated_text);
     }

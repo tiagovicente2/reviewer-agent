@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -16,11 +17,19 @@ use crate::policy::{
     is_publishable_finding, sanitize_review_text,
 };
 use crate::process::{
-    command_exists, run_command, run_command_bytes, run_command_streaming_cancellable,
+    command_exists, run_command, run_command_bytes, run_command_cancellable,
+    run_command_streaming_cancellable,
 };
 use crate::storage::{now_iso_timestamp, PullRequestCache};
 
 const GH_ENV: &[(&str, &str)] = &[("GH_PROMPT_DISABLED", "1")];
+const AUTH_CACHE_TTL: Duration = Duration::from_secs(30);
+
+static AUTH_CACHE: OnceLock<Mutex<Option<(Instant, GitHubAuthState)>>> = OnceLock::new();
+
+fn auth_cache() -> &'static Mutex<Option<(Instant, GitHubAuthState)>> {
+    AUTH_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedPrRef {
@@ -238,6 +247,22 @@ pub fn fetch_github_asset_bytes(url: &str) -> Result<Vec<u8>, String> {
     if !is_github_image_host(url) {
         return Err("Only GitHub asset URLs are fetched.".to_string());
     }
+
+    let is_api_url = url.starts_with("https://api.github.com/");
+    if !is_api_url
+        && command_exists("curl")
+        && let Ok((bytes, _stderr, code)) = run_command_bytes(
+            "curl",
+            &["-fsSL", "--max-time", "15", url],
+            &[],
+            Duration::from_secs(20),
+        )
+        && code == 0
+        && !bytes.is_empty()
+    {
+        return Ok(bytes);
+    }
+
     if let Ok((bytes, _stderr, code)) = run_command_bytes(
         "gh",
         &[
@@ -256,7 +281,8 @@ pub fn fetch_github_asset_bytes(url: &str) -> Result<Vec<u8>, String> {
         return Ok(bytes);
     }
 
-    if command_exists("curl")
+    if is_api_url
+        && command_exists("curl")
         && let Ok((bytes, stderr, code)) = run_command_bytes(
             "curl",
             &["-fsSL", "--max-time", "15", url],
@@ -276,9 +302,20 @@ pub fn fetch_github_asset_bytes(url: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn check_auth_status() -> GitHubAuthState {
-    let version = run_command("gh", &["--version"], None, GH_ENV, Duration::from_secs(5));
-    if version.is_err() || !version.as_ref().unwrap().is_success() {
-        return GitHubAuthState {
+    {
+        let guard = auth_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, state)) = guard.as_ref()
+            && at.elapsed() < AUTH_CACHE_TTL
+        {
+            return state.clone();
+        }
+    }
+    check_auth_status_uncached()
+}
+
+pub fn check_auth_status_uncached() -> GitHubAuthState {
+    if !command_exists("gh") {
+        let state = GitHubAuthState {
             cli_installed: false,
             authenticated: false,
             username: None,
@@ -287,6 +324,9 @@ pub fn check_auth_status() -> GitHubAuthState {
                     .to_string(),
             ),
         };
+        let mut guard = auth_cache().lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some((Instant::now(), state.clone()));
+        return state;
     }
 
     let status = run_command(
@@ -297,7 +337,7 @@ pub fn check_auth_status() -> GitHubAuthState {
         Duration::from_secs(8),
     );
 
-    match status {
+    let state = match status {
         Ok(res) if res.is_success() => {
             let combined = format!("{}\n{}", res.stdout, res.stderr);
             let username = extract_username_from_status(&combined).or_else(fetch_viewer_login);
@@ -327,7 +367,11 @@ pub fn check_auth_status() -> GitHubAuthState {
             username: None,
             error: Some(err),
         },
-    }
+    };
+
+    let mut guard = auth_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((Instant::now(), state.clone()));
+    state
 }
 
 fn extract_username_from_status(text: &str) -> Option<String> {
@@ -399,7 +443,7 @@ where
         true,
         on_line,
     )?;
-    let status = check_auth_status();
+    let status = check_auth_status_uncached();
     if !status.authenticated && !res.is_success() {
         let msg = first_non_empty(&res.stderr, &res.stdout);
         return Err(if msg.is_empty() {
@@ -610,17 +654,19 @@ pub fn search_pull_requests(
 
     if let Some(parsed) = parse_pull_request_query(trimmed) {
         let details = get_pull_request_details(&parsed.repo, parsed.number)?;
-        return Ok(vec![GitHubPullRequestSummary {
+        let summary = GitHubPullRequestSummary {
             id: details.pr_key(),
             number: details.pull_request_number,
-            title: details.title,
-            repo: details.repo,
-            author: details.author,
-            url: details.url,
+            title: details.title.clone(),
+            repo: details.repo.clone(),
+            author: details.author.clone(),
+            url: details.url.clone(),
             updated_at: now_iso_timestamp(),
             is_draft: details.is_draft,
             review_request_type: ReviewRequestType::Direct,
-        }]);
+        };
+        let _ = PullRequestCache::default().save_details(&details);
+        return Ok(vec![summary]);
     }
 
     let mut args = vec![
@@ -754,16 +800,13 @@ pub fn get_pull_request_for_review(
         return Ok(cached);
     }
 
-    let (details_res, threads_res, diff_res) = std::thread::scope(|scope| {
-        let h_view = scope.spawn(|| get_pull_request_details_base(repo, pull_request_number));
-        let h_threads =
-            scope.spawn(|| fetch_review_threads(repo, pull_request_number).unwrap_or_default());
+    let (details_res, diff_res) = std::thread::scope(|scope| {
+        let h_det = scope.spawn(|| get_pull_request_details(repo, pull_request_number));
         let h_diff = scope.spawn(|| get_pull_request_diff_with_fallback(repo, pull_request_number));
         (
-            h_view
+            h_det
                 .join()
                 .unwrap_or_else(|_| Err("Failed to join PR details task.".to_string())),
-            h_threads.join().unwrap_or_default(),
             h_diff
                 .join()
                 .unwrap_or_else(|_| (String::new(), Some("Failed to join PR diff task.".to_string()))),
@@ -771,7 +814,6 @@ pub fn get_pull_request_for_review(
     });
 
     let mut details = details_res?;
-    details.review_threads = threads_res;
 
     let (diff, diff_error) = if !force_refresh
         && diff_res.0.is_empty()
@@ -793,11 +835,22 @@ pub fn get_pull_request_diff_with_fallback(
     repo: &str,
     pull_request_number: u64,
 ) -> (String, Option<String>) {
-    match get_pull_request_diff(repo, pull_request_number) {
+    get_pull_request_diff_with_fallback_cancellable(repo, pull_request_number, None)
+}
+
+pub fn get_pull_request_diff_with_fallback_cancellable(
+    repo: &str,
+    pull_request_number: u64,
+    cancel: Option<&AtomicBool>,
+) -> (String, Option<String>) {
+    match get_pull_request_diff_cancellable(repo, pull_request_number, cancel) {
         Ok(diff) => (diff, None),
         Err(primary_err) => {
+            if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                return (String::new(), Some(primary_err));
+            }
             if let Ok(Some(reconstructed)) =
-                fetch_paginated_pr_files_diff(repo, pull_request_number)
+                fetch_paginated_pr_files_diff_cancellable(repo, pull_request_number, cancel)
             {
                 let note = Some(format!(
                     "GitHub full diff endpoint failed ({primary_err}); loaded available per-file patches via Pull Request Files API."
@@ -869,17 +922,19 @@ pub fn build_unified_diff_from_pr_files_json(raw_json: &str) -> Result<Option<St
     }
 }
 
-fn fetch_paginated_pr_files_diff(
+fn fetch_paginated_pr_files_diff_cancellable(
     repo: &str,
     pull_request_number: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Option<String>, String> {
     let endpoint = format!("repos/{repo}/pulls/{pull_request_number}/files?per_page=100");
-    let res = run_command(
+    let res = run_command_cancellable(
         "gh",
         &["api", "--paginate", &endpoint],
         None,
         GH_ENV,
         Duration::from_secs(45),
+        cancel,
     )?;
     if !res.is_success() {
         return Err(first_non_empty(&res.stderr, &res.stdout));
@@ -891,10 +946,31 @@ pub fn get_pull_request_details(
     repo: &str,
     pull_request_number: u64,
 ) -> Result<GitHubPullRequestDetails, String> {
+    get_pull_request_details_cancellable(repo, pull_request_number, None)
+}
+
+pub fn get_pull_request_details_cancellable(
+    repo: &str,
+    pull_request_number: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<GitHubPullRequestDetails, String> {
+    if let Some((owner, name)) = repo.split_once('/')
+        && let Ok(details) =
+            fetch_pull_request_details_graphql(repo, owner, name, pull_request_number, cancel)
+    {
+        return Ok(details);
+    }
+
+    if cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err("Command cancelled.".to_string());
+    }
+
     let (details_res, threads_res) = std::thread::scope(|scope| {
-        let h_view = scope.spawn(|| get_pull_request_details_base(repo, pull_request_number));
-        let h_threads =
-            scope.spawn(|| fetch_review_threads(repo, pull_request_number).unwrap_or_default());
+        let h_view =
+            scope.spawn(|| get_pull_request_details_base(repo, pull_request_number, cancel));
+        let h_threads = scope.spawn(|| {
+            fetch_review_threads(repo, pull_request_number, cancel).unwrap_or_default()
+        });
         (
             h_view
                 .join()
@@ -907,12 +983,144 @@ pub fn get_pull_request_details(
     Ok(details)
 }
 
+fn fetch_pull_request_details_graphql(
+    repo: &str,
+    owner: &str,
+    name: &str,
+    pull_request_number: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<GitHubPullRequestDetails, String> {
+    let query = r#"
+query PullRequestFullDetails($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number
+      title
+      url
+      body
+      state
+      isDraft
+      headRefOid
+      headRefName
+      baseRefName
+      changedFiles
+      additions
+      deletions
+      reviewDecision
+      files(first: 100) {
+        nodes {
+          path
+          additions
+          deletions
+        }
+      }
+      reviews(last: 100) {
+        nodes {
+          author {
+            login
+          }
+          state
+          submittedAt
+        }
+      }
+      reviewRequests(first: 100) {
+        nodes {
+          requestedReviewer {
+            __typename
+            ... on User {
+              login
+            }
+            ... on Team {
+              slug
+              name
+            }
+          }
+        }
+      }
+      reviewThreads(first: 100) {
+        nodes {
+          id
+          path
+          line
+          originalLine
+          isResolved
+          isOutdated
+          comments(last: 20) {
+            nodes {
+              author {
+                login
+              }
+              body
+              createdAt
+              url
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+    let num_arg = format!("number={pull_request_number}");
+    let res = run_command_cancellable(
+        "gh",
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={query}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
+            "-F",
+            &num_arg,
+        ],
+        None,
+        GH_ENV,
+        Duration::from_secs(20),
+        cancel,
+    )?;
+
+    if !res.is_success() {
+        return Err(first_non_empty(&res.stderr, &res.stdout));
+    }
+
+    parse_pull_request_details_graphql(repo, pull_request_number, &res.stdout)
+}
+
+pub fn parse_pull_request_details_graphql(
+    repo: &str,
+    pull_request_number: u64,
+    raw_json: &str,
+) -> Result<GitHubPullRequestDetails, String> {
+    let root: Value = serde_json::from_str(raw_json)
+        .map_err(|e| format!("Failed to parse GraphQL PR details JSON: {e}"))?;
+    let v = root
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .and_then(|r| r.get("pullRequest"))
+        .filter(|p| !p.is_null())
+        .ok_or_else(|| "Pull request not found in GraphQL response.".to_string())?;
+
+    let mut details = parse_pull_request_details_value(repo, pull_request_number, v);
+    if let Some(t_nodes) = v
+        .get("reviewThreads")
+        .and_then(|t| t.get("nodes"))
+        .and_then(|n| n.as_array())
+    {
+        details.review_threads = parse_review_thread_nodes(t_nodes);
+    }
+    Ok(details)
+}
+
 fn get_pull_request_details_base(
     repo: &str,
     pull_request_number: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<GitHubPullRequestDetails, String> {
     let num_str = pull_request_number.to_string();
-    let res = run_command(
+    let res = run_command_cancellable(
         "gh",
         &[
             "pr",
@@ -926,6 +1134,7 @@ fn get_pull_request_details_base(
         None,
         GH_ENV,
         Duration::from_secs(20),
+        cancel,
     )?;
 
     if !res.is_success() {
@@ -935,6 +1144,14 @@ fn get_pull_request_details_base(
     let v: Value = serde_json::from_str(&res.stdout)
         .map_err(|e| format!("Failed to parse `gh pr view` JSON: {e}"))?;
 
+    Ok(parse_pull_request_details_value(repo, pull_request_number, &v))
+}
+
+fn parse_pull_request_details_value(
+    repo: &str,
+    pull_request_number: u64,
+    v: &Value,
+) -> GitHubPullRequestDetails {
     let title = v
         .get("title")
         .and_then(|x| x.as_str())
@@ -993,7 +1210,10 @@ fn get_pull_request_details_base(
         .map(str::to_string);
 
     let mut files = Vec::new();
-    if let Some(arr) = v.get("files").and_then(|x| x.as_array()) {
+    let file_arr = v
+        .get("files")
+        .and_then(|x| x.as_array().or_else(|| x.get("nodes").and_then(|n| n.as_array())));
+    if let Some(arr) = file_arr {
         for f in arr {
             let path = f
                 .get("path")
@@ -1014,7 +1234,10 @@ fn get_pull_request_details_base(
     }
 
     let mut reviews = Vec::new();
-    if let Some(arr) = v.get("reviews").and_then(|x| x.as_array()) {
+    let review_arr = v
+        .get("reviews")
+        .and_then(|x| x.as_array().or_else(|| x.get("nodes").and_then(|n| n.as_array())));
+    if let Some(arr) = review_arr {
         for r in arr {
             let r_author = r
                 .get("author")
@@ -1044,12 +1267,25 @@ fn get_pull_request_details_base(
     }
 
     let mut review_requests = Vec::new();
-    if let Some(arr) = v.get("reviewRequests").and_then(|x| x.as_array()) {
-        for req in arr {
+    let req_arr = v
+        .get("reviewRequests")
+        .and_then(|x| x.as_array().or_else(|| x.get("nodes").and_then(|n| n.as_array())));
+    if let Some(arr) = req_arr {
+        for raw_req in arr {
+            let req = raw_req.get("requestedReviewer").unwrap_or(raw_req);
+            if req.is_null() {
+                continue;
+            }
             let typename = req
                 .get("__typename")
                 .and_then(|x| x.as_str())
-                .unwrap_or("User");
+                .unwrap_or_else(|| {
+                    if req.get("slug").is_some() && req.get("login").is_none() {
+                        "Team"
+                    } else {
+                        "User"
+                    }
+                });
             if typename == "Team" {
                 let slug = req
                     .get("slug")
@@ -1081,7 +1317,7 @@ fn get_pull_request_details_base(
 
     let body = rewrite_github_asset_urls(&raw_body, repo, &head_ref_name);
 
-    Ok(GitHubPullRequestDetails {
+    GitHubPullRequestDetails {
         repo: repo.to_string(),
         pull_request_number,
         title,
@@ -1107,12 +1343,13 @@ fn get_pull_request_details_base(
         files,
         diff: String::new(),
         diff_error: None,
-    })
+    }
 }
 
 fn fetch_review_threads(
     repo: &str,
     pull_request_number: u64,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<GitHubPullRequestReviewThread>, String> {
     let Some((owner, name)) = repo.split_once('/') else {
         return Ok(Vec::new());
@@ -1146,7 +1383,7 @@ query PullRequestThreads($owner: String!, $name: String!, $number: Int!) {
 }
 "#;
     let num_arg = format!("number={pull_request_number}");
-    let res = run_command(
+    let res = run_command_cancellable(
         "gh",
         &[
             "api",
@@ -1163,6 +1400,7 @@ query PullRequestThreads($owner: String!, $name: String!, $number: Int!) {
         None,
         GH_ENV,
         Duration::from_secs(15),
+        cancel,
     )?;
 
     if !res.is_success() {
@@ -1181,6 +1419,10 @@ query PullRequestThreads($owner: String!, $name: String!, $number: Int!) {
         return Ok(Vec::new());
     };
 
+    Ok(parse_review_thread_nodes(nodes))
+}
+
+fn parse_review_thread_nodes(nodes: &[Value]) -> Vec<GitHubPullRequestReviewThread> {
     let mut threads = Vec::new();
     for node in nodes {
         let id = node
@@ -1249,12 +1491,20 @@ query PullRequestThreads($owner: String!, $name: String!, $number: Int!) {
         });
     }
 
-    Ok(threads)
+    threads
 }
 
 pub fn get_pull_request_diff(repo: &str, pull_request_number: u64) -> Result<String, String> {
+    get_pull_request_diff_cancellable(repo, pull_request_number, None)
+}
+
+pub fn get_pull_request_diff_cancellable(
+    repo: &str,
+    pull_request_number: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
     let num_str = pull_request_number.to_string();
-    let res = run_command(
+    let res = run_command_cancellable(
         "gh",
         &[
             "pr",
@@ -1267,6 +1517,7 @@ pub fn get_pull_request_diff(repo: &str, pull_request_number: u64) -> Result<Str
         None,
         GH_ENV,
         Duration::from_secs(30),
+        cancel,
     )?;
     if !res.is_success() {
         return Err(first_non_empty(&res.stderr, &res.stdout));
@@ -1720,5 +1971,58 @@ mod tests {
         assert_eq!(items[0].review_request_type, ReviewRequestType::Direct);
         assert_eq!(items[1].review_request_type, ReviewRequestType::Team);
         assert!(items[1].is_draft);
+    }
+
+    #[test]
+    fn parses_graphql_full_pr_details_with_threads() {
+        let sample = r#"{
+          "data": {
+            "repository": {
+              "pullRequest": {
+                "number": 2245,
+                "title": "Fix approval wrapping",
+                "url": "https://github.com/px-center/px-mobile-motorista/pull/2245",
+                "body": "See ![shot](./docs/a.png)",
+                "state": "OPEN",
+                "isDraft": false,
+                "headRefOid": "deadbeef1234",
+                "headRefName": "feat/wrap",
+                "baseRefName": "main",
+                "changedFiles": 1,
+                "additions": 10,
+                "deletions": 2,
+                "reviewDecision": "REVIEW_REQUIRED",
+                "files": { "nodes": [{ "path": "src/main.rs", "additions": 10, "deletions": 2 }] },
+                "reviews": { "nodes": [{ "author": { "login": "alice" }, "state": "COMMENTED", "submittedAt": "2026-11-16T01:00:00Z" }] },
+                "reviewRequests": { "nodes": [{ "requestedReviewer": { "__typename": "Team", "slug": "mobile" } }] },
+                "reviewThreads": {
+                  "nodes": [{
+                    "id": "T1",
+                    "path": "src/main.rs",
+                    "line": 42,
+                    "originalLine": 40,
+                    "isResolved": false,
+                    "isOutdated": false,
+                    "comments": { "nodes": [{ "author": { "login": "bob" }, "body": "Looks good", "createdAt": "2026-11-16T02:00:00Z", "url": "https://github.com/..." }] }
+                  }]
+                }
+              }
+            }
+          }
+        }"#;
+
+        let details = parse_pull_request_details_graphql(
+            "px-center/px-mobile-motorista",
+            2245,
+            sample,
+        )
+        .unwrap();
+        assert_eq!(details.head_sha, "deadbeef1234");
+        assert_eq!(details.files.len(), 1);
+        assert_eq!(details.review_requests[0].login, "mobile");
+        assert_eq!(details.review_requests[0].kind, "team");
+        assert_eq!(details.review_threads.len(), 1);
+        assert_eq!(details.review_threads[0].line, Some(42));
+        assert!(details.body.contains("https://raw.githubusercontent.com/px-center/px-mobile-motorista/feat/wrap/docs/a.png"));
     }
 }
