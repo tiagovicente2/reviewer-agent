@@ -17,7 +17,8 @@ use crate::agent::{
 use crate::github::{
     check_auth_status, extract_markdown_image_urls, fetch_github_asset_bytes,
     get_pull_request_for_review, list_review_requests, publish_finding, publish_inline_comment,
-    search_pull_requests, start_github_login_streaming, submit_review, SubmitReviewOutcome,
+    rewrite_github_asset_urls, search_pull_requests, start_github_login_streaming, submit_review,
+    SubmitReviewOutcome,
 };
 use crate::model::{
     AgentAvailability, AppSettings, CacheStats, ChangedFile, CodeAgent,
@@ -30,7 +31,7 @@ use crate::model::{
 use crate::policy::reconcile_published_findings;
 use crate::storage::{
     clear_all_caches, export_review_to_file, load_app_settings, load_cache_stats,
-    now_iso_timestamp, save_app_settings, ReviewStore,
+    now_iso_timestamp, save_app_settings, PullRequestCache, ReviewStore,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -509,12 +510,46 @@ impl AppState {
     pub fn select_pull_request(&mut self, repo: &str, number: u64, force_refresh: bool) {
         let key = format!("{repo}#{number}");
         self.selected_pr_key = Some(key);
-        self.pr_loading = true;
         self.pr_error = None;
         self.inline_composer = None;
         self.review_finding_edit = None;
         self.review_generation_error = None;
 
+        if !force_refresh && !self.is_headless_scene {
+            let inbox_updated_at = self
+                .search_results
+                .as_deref()
+                .unwrap_or(&self.inbox_prs)
+                .iter()
+                .find(|p| p.repo == repo && p.number == number)
+                .map(|p| p.updated_at.clone());
+
+            let cache = PullRequestCache::default();
+            if let Some(mut cached) =
+                cache.get_fresh_details_if_cached(repo, number, inbox_updated_at.as_deref())
+                && (!cached.diff.is_empty() || cached.changed_files_count == 0)
+            {
+                cached.body =
+                    rewrite_github_asset_urls(&cached.body, repo, &cached.head_ref_name);
+                let store = ReviewStore::default();
+                let saved_review = store
+                    .get_saved_review(&cached.repo, cached.pull_request_number, &cached.head_sha)
+                    .or_else(|| {
+                        store.get_latest_review_for_pr(&cached.repo, cached.pull_request_number)
+                    })
+                    .map(|mut r| {
+                        r.findings =
+                            reconcile_published_findings(&r.findings, &cached.review_threads);
+                        r
+                    });
+                self.pr_loading = false;
+                self.apply_loaded_pr(cached, saved_review);
+                self.cache_stats = load_cache_stats();
+                return;
+            }
+        }
+
+        self.pr_loading = true;
         let repo_owned = repo.to_string();
         self.spawn_bg(move |tx, waker| {
             let result = get_pull_request_for_review(&repo_owned, number, force_refresh);
@@ -1472,7 +1507,9 @@ impl AppState {
             self.settings_model_edit = TextEdit::new(cur.clone());
         }
 
-        let _ = save_app_settings(&self.settings);
+        if !self.is_headless_scene {
+            let _ = save_app_settings(&self.settings);
+        }
 
         if let Some(w) = &self.waker {
             w();
@@ -1494,7 +1531,9 @@ impl AppState {
         let trimmed = model_id.trim();
         self.settings.model = Some(trimmed.to_string());
         self.settings_model_edit = TextEdit::new(trimmed);
-        let _ = save_app_settings(&self.settings);
+        if !self.is_headless_scene {
+            let _ = save_app_settings(&self.settings);
+        }
         if let Some(w) = &self.waker {
             w();
         }

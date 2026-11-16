@@ -2,9 +2,11 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::model::{
     AppSettings, CacheStats, CodeAgent, ColorMode, CustomInstruction, GeneratedReview,
@@ -378,39 +380,126 @@ impl Default for PullRequestCache {
     }
 }
 
+static PR_CACHE_MEM: OnceLock<Mutex<HashMap<PathBuf, PullRequestCacheFile>>> = OnceLock::new();
+static REVIEW_STORE_MEM: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, StoredReviewRecord>>>> =
+    OnceLock::new();
+static LEGACY_SQLITE_MIGRATED: OnceLock<()> = OnceLock::new();
+
+fn pr_cache_mem() -> &'static Mutex<HashMap<PathBuf, PullRequestCacheFile>> {
+    PR_CACHE_MEM.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn review_store_mem() -> &'static Mutex<HashMap<PathBuf, HashMap<String, StoredReviewRecord>>> {
+    REVIEW_STORE_MEM.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn is_corrupted_protocol_review(review: &GeneratedReview) -> bool {
+    if !review.findings.is_empty() {
+        return false;
+    }
+    let s = review.summary.trim_start();
+    s.starts_with("{\"type\":\"session\"")
+        || s.starts_with("{\"type\":\"agent_start\"")
+        || s.starts_with("{\"type\":\"turn_start\"")
+        || s.starts_with("{\"type\":\"step_start\"")
+        || s.starts_with("{\"type\":\"thread.started\"")
+        || s.contains("\"errorMessage\"")
+}
+
+fn load_pr_cache_from_disk(path: &Path) -> PullRequestCacheFile {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return PullRequestCacheFile::default();
+    };
+    if let Ok(parsed) = serde_json::from_str::<PullRequestCacheFile>(&raw) {
+        return parsed;
+    }
+    // Tolerant per-entry fallback so one malformed entry never invalidates the cache.
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw) else {
+        return PullRequestCacheFile::default();
+    };
+    let mut out = PullRequestCacheFile::default();
+    if let Some(Value::Object(details_map)) = root.get("details") {
+        for (k, v) in details_map {
+            if let Ok(entry) = serde_json::from_value::<CachedDetailsEntry>(v.clone()) {
+                out.details.insert(k.clone(), entry);
+            }
+        }
+    }
+    if let Some(Value::Object(diffs_map)) = root.get("diffs") {
+        for (k, v) in diffs_map {
+            if let Ok(entry) = serde_json::from_value::<CachedDiffEntry>(v.clone()) {
+                out.diffs.insert(k.clone(), entry);
+            }
+        }
+    }
+    out
+}
+
 impl PullRequestCache {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
     }
 
+    fn with_cache<R>(&self, f: impl FnOnce(&PullRequestCacheFile) -> R) -> R {
+        let mut guard = pr_cache_mem().lock().unwrap_or_else(|e| e.into_inner());
+        let file = guard
+            .entry(self.path.clone())
+            .or_insert_with(|| load_pr_cache_from_disk(&self.path));
+        f(file)
+    }
+
     pub fn load(&self) -> PullRequestCacheFile {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
-            return PullRequestCacheFile::default();
-        };
-        serde_json::from_str::<PullRequestCacheFile>(&raw).unwrap_or_default()
+        self.with_cache(Clone::clone)
     }
 
     pub fn save(&self, mut file: PullRequestCacheFile) -> Result<(), String> {
         prune_map_by_updated_at(&mut file.details, MAX_CACHED_DETAILS, |e| &e.updated_at);
         prune_map_by_updated_at(&mut file.diffs, MAX_CACHED_DIFFS, |e| &e.updated_at);
-        let json = serde_json::to_string_pretty(&file)
+        let json = serde_json::to_string(&file)
             .map_err(|e| format!("Failed to serialize PR cache: {e}"))?;
+        {
+            let mut guard = pr_cache_mem().lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(self.path.clone(), file);
+        }
         write_atomic(&self.path, &format!("{json}\n"))
     }
 
-    pub fn get_details(&self, repo: &str, pull_request_number: u64) -> Option<GitHubPullRequestDetails> {
-        let file = self.load();
-        let key = format!("{repo}#{pull_request_number}");
-        file.details.get(&key).map(|entry| {
+    pub fn get_fresh_details_if_cached(
+        &self,
+        repo: &str,
+        pull_request_number: u64,
+        min_updated_at: Option<&str>,
+    ) -> Option<GitHubPullRequestDetails> {
+        self.with_cache(|file| {
+            let exact_key = format!("{repo}#{pull_request_number}");
+            let entry = file.details.get(&exact_key).or_else(|| {
+                file.details
+                    .values()
+                    .filter(|e| e.repo == repo && e.pull_request_number == pull_request_number)
+                    .max_by(|a, b| a.updated_at.cmp(&b.updated_at))
+            })?;
+
+            if let Some(min_ts) = min_updated_at
+                && !min_ts.is_empty()
+                && entry.updated_at.as_str() < min_ts
+            {
+                return None;
+            }
+
             let mut details = entry.details.clone();
-            if details.diff.is_empty() {
-                let diff_key = format!("{repo}#{pull_request_number}:{}", details.head_sha);
-                if let Some(d) = file.diffs.get(&diff_key) {
+            if details.diff.is_empty() && !details.head_sha.is_empty() {
+                let sha_key = format!("{repo}#{pull_request_number}:{}", details.head_sha);
+                let v2_key = format!("{sha_key}:diff-v2");
+                if let Some(d) = file.diffs.get(&sha_key).or_else(|| file.diffs.get(&v2_key)) {
                     details.diff = d.diff.clone();
                 }
             }
-            details
+            Some(details)
         })
+    }
+
+    pub fn get_details(&self, repo: &str, pull_request_number: u64) -> Option<GitHubPullRequestDetails> {
+        self.get_fresh_details_if_cached(repo, pull_request_number, None)
     }
 
     pub fn save_details(&self, details: &GitHubPullRequestDetails) -> Result<(), String> {
@@ -444,9 +533,14 @@ impl PullRequestCache {
     }
 
     pub fn get_diff(&self, repo: &str, pull_request_number: u64, head_sha: &str) -> Option<String> {
-        let file = self.load();
-        let key = format!("{repo}#{pull_request_number}:{head_sha}");
-        file.diffs.get(&key).map(|e| e.diff.clone())
+        self.with_cache(|file| {
+            let sha_key = format!("{repo}#{pull_request_number}:{head_sha}");
+            let v2_key = format!("{sha_key}:diff-v2");
+            file.diffs
+                .get(&sha_key)
+                .or_else(|| file.diffs.get(&v2_key))
+                .map(|e| e.diff.clone())
+        })
     }
 
     pub fn save_diff(
@@ -476,8 +570,7 @@ impl PullRequestCache {
     }
 
     pub fn counts(&self) -> (usize, usize) {
-        let file = self.load();
-        (file.details.len(), file.diffs.len())
+        self.with_cache(|file| (file.details.len(), file.diffs.len()))
     }
 }
 
@@ -502,7 +595,9 @@ pub struct ReviewStore {
 impl Default for ReviewStore {
     fn default() -> Self {
         let store = Self::new(data_dir().join("generated-reviews.json"));
-        store.migrate_legacy_sqlite_if_needed();
+        LEGACY_SQLITE_MIGRATED.get_or_init(|| {
+            store.migrate_legacy_sqlite_if_needed();
+        });
         store
     }
 }
@@ -512,17 +607,29 @@ impl ReviewStore {
         Self { path }
     }
 
+    fn with_map<R>(&self, f: impl FnOnce(&HashMap<String, StoredReviewRecord>) -> R) -> R {
+        let mut guard = review_store_mem().lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.entry(self.path.clone()).or_insert_with(|| {
+            let Ok(raw) = fs::read_to_string(&self.path) else {
+                return HashMap::new();
+            };
+            serde_json::from_str::<HashMap<String, StoredReviewRecord>>(&raw).unwrap_or_default()
+        });
+        f(map)
+    }
+
     pub fn load(&self) -> HashMap<String, StoredReviewRecord> {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
-            return HashMap::new();
-        };
-        serde_json::from_str::<HashMap<String, StoredReviewRecord>>(&raw).unwrap_or_default()
+        self.with_map(Clone::clone)
     }
 
     pub fn save(&self, mut map: HashMap<String, StoredReviewRecord>) -> Result<(), String> {
         prune_map_by_updated_at(&mut map, MAX_SAVED_REVIEWS, |e| &e.updated_at);
         let json = serde_json::to_string_pretty(&map)
             .map_err(|e| format!("Failed to serialize reviews store: {e}"))?;
+        {
+            let mut guard = review_store_mem().lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(self.path.clone(), map);
+        }
         write_atomic(&self.path, &format!("{json}\n"))
     }
 
@@ -532,9 +639,12 @@ impl ReviewStore {
         pull_request_number: u64,
         head_sha: &str,
     ) -> Option<GeneratedReview> {
-        let map = self.load();
         let key = format!("{repo}#{pull_request_number}:{head_sha}");
-        map.get(&key).map(|r| r.review.clone())
+        self.with_map(|map| {
+            map.get(&key)
+                .filter(|r| !is_corrupted_protocol_review(&r.review))
+                .map(|r| r.review.clone())
+        })
     }
 
     pub fn get_latest_review_for_pr(
@@ -542,12 +652,13 @@ impl ReviewStore {
         repo: &str,
         pull_request_number: u64,
     ) -> Option<GeneratedReview> {
-        let map = self.load();
         let prefix = format!("{repo}#{pull_request_number}:");
-        map.iter()
-            .filter(|(k, _)| k.starts_with(&prefix))
-            .max_by(|a, b| a.1.updated_at.cmp(&b.1.updated_at))
-            .map(|(_, v)| v.review.clone())
+        self.with_map(|map| {
+            map.iter()
+                .filter(|(k, r)| k.starts_with(&prefix) && !is_corrupted_protocol_review(&r.review))
+                .max_by(|a, b| a.1.updated_at.cmp(&b.1.updated_at))
+                .map(|(_, v)| v.review.clone())
+        })
     }
 
     pub fn save_generated_review(
@@ -557,6 +668,9 @@ impl ReviewStore {
         head_sha: &str,
         review: &GeneratedReview,
     ) -> Result<(), String> {
+        if is_corrupted_protocol_review(review) {
+            return Ok(());
+        }
         let mut map = self.load();
         let key = format!("{repo}#{pull_request_number}:{head_sha}");
         map.insert(
@@ -577,7 +691,7 @@ impl ReviewStore {
     }
 
     pub fn count(&self) -> usize {
-        self.load().len()
+        self.with_map(|map| map.len())
     }
 
     fn migrate_legacy_sqlite_if_needed(&self) {

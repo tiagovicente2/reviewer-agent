@@ -225,6 +225,8 @@ fn is_github_image_host(url: &str) -> bool {
         host.as_str(),
         "github.com"
             | "raw.githubusercontent.com"
+            | "gist.githubusercontent.com"
+            | "objects.githubusercontent.com"
             | "user-images.githubusercontent.com"
             | "private-user-images.githubusercontent.com"
             | "avatars.githubusercontent.com"
@@ -746,27 +748,39 @@ pub fn get_pull_request_for_review(
     let cache = PullRequestCache::default();
     if !force_refresh
         && let Some(mut cached) = cache.get_details(repo, pull_request_number)
+        && (!cached.diff.is_empty() || cached.changed_files_count == 0)
     {
-        if cached.diff.is_empty()
-            && !cached.head_sha.is_empty()
-            && let Some(diff) = cache.get_diff(repo, pull_request_number, &cached.head_sha)
-        {
-            cached.diff = diff;
-        }
-        if !cached.diff.is_empty() {
-            cached.body = rewrite_github_asset_urls(&cached.body, repo, &cached.head_ref_name);
-            return Ok(cached);
-        }
+        cached.body = rewrite_github_asset_urls(&cached.body, repo, &cached.head_ref_name);
+        return Ok(cached);
     }
 
-    let mut details = get_pull_request_details(repo, pull_request_number)?;
+    let (details_res, threads_res, diff_res) = std::thread::scope(|scope| {
+        let h_view = scope.spawn(|| get_pull_request_details_base(repo, pull_request_number));
+        let h_threads =
+            scope.spawn(|| fetch_review_threads(repo, pull_request_number).unwrap_or_default());
+        let h_diff = scope.spawn(|| get_pull_request_diff_with_fallback(repo, pull_request_number));
+        (
+            h_view
+                .join()
+                .unwrap_or_else(|_| Err("Failed to join PR details task.".to_string())),
+            h_threads.join().unwrap_or_default(),
+            h_diff
+                .join()
+                .unwrap_or_else(|_| (String::new(), Some("Failed to join PR diff task.".to_string()))),
+        )
+    });
+
+    let mut details = details_res?;
+    details.review_threads = threads_res;
+
     let (diff, diff_error) = if !force_refresh
+        && diff_res.0.is_empty()
         && !details.head_sha.is_empty()
         && let Some(cached_diff) = cache.get_diff(repo, pull_request_number, &details.head_sha)
     {
         (cached_diff, None)
     } else {
-        get_pull_request_diff_with_fallback(repo, pull_request_number)
+        diff_res
     };
 
     details.diff = diff;
@@ -874,6 +888,26 @@ fn fetch_paginated_pr_files_diff(
 }
 
 pub fn get_pull_request_details(
+    repo: &str,
+    pull_request_number: u64,
+) -> Result<GitHubPullRequestDetails, String> {
+    let (details_res, threads_res) = std::thread::scope(|scope| {
+        let h_view = scope.spawn(|| get_pull_request_details_base(repo, pull_request_number));
+        let h_threads =
+            scope.spawn(|| fetch_review_threads(repo, pull_request_number).unwrap_or_default());
+        (
+            h_view
+                .join()
+                .unwrap_or_else(|_| Err("Failed to join PR details task.".to_string())),
+            h_threads.join().unwrap_or_default(),
+        )
+    });
+    let mut details = details_res?;
+    details.review_threads = threads_res;
+    Ok(details)
+}
+
+fn get_pull_request_details_base(
     repo: &str,
     pull_request_number: u64,
 ) -> Result<GitHubPullRequestDetails, String> {
@@ -1045,7 +1079,6 @@ pub fn get_pull_request_details(
         }
     }
 
-    let review_threads = fetch_review_threads(repo, pull_request_number).unwrap_or_default();
     let body = rewrite_github_asset_urls(&raw_body, repo, &head_ref_name);
 
     Ok(GitHubPullRequestDetails {
@@ -1070,7 +1103,7 @@ pub fn get_pull_request_details(
         review_decision,
         reviews,
         review_requests,
-        review_threads,
+        review_threads: Vec::new(),
         files,
         diff: String::new(),
         diff_error: None,

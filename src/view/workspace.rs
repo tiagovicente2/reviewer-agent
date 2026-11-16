@@ -11,9 +11,15 @@ use crate::state::{AppState, WorkspaceTab};
 use crate::view::{changes, mono_small, overview, review_tab, scroll_y, severity_pill, verdict_pill};
 
 pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
-    let title = match &s.active_pr {
-        Some(pr) => format!("{} #{}", pr.repo, pr.pull_request_number),
-        None => "Reviewer Agent".to_string(),
+    let title = if s.pr_loading
+        && let Some(key) = &s.selected_pr_key
+    {
+        key.replace('#', " #")
+    } else {
+        match &s.active_pr {
+            Some(pr) => format!("{} #{}", pr.repo, pr.pull_request_number),
+            None => "Reviewer Agent".to_string(),
+        }
     };
 
     let is_generating = s.review_generating_key.is_some();
@@ -405,6 +411,27 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_h(0.0)
         .fill(c.bg_base)
         .child(subheader);
+
+    if s.pr_loading {
+        let target = s.selected_pr_key.as_deref().unwrap_or("pull request");
+        root = root.child(
+            row()
+                .key("workspace-pr-loading-banner")
+                .w_full()
+                .px(16.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .fill(c.info.bg)
+                .border_sides([0.0, 0.0, 1.0, 0.0], c.info.border)
+                .child(icon(&icons::REFRESH, 14.0).color(c.info.fg))
+                .child(
+                    text(format!("Loading {target} from GitHub..."))
+                        .font(k.ty.small_medium)
+                        .color(c.info.fg),
+                ),
+        );
+    }
 
     if let Some(err) = &s.pr_error {
         let mut banner = row()

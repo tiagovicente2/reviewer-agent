@@ -154,7 +154,10 @@ mod tests {
 
     #[test]
     fn switching_agent_updates_models_and_selection() {
-        let mut state = AppState::default();
+        let mut state = AppState {
+            is_headless_scene: true,
+            ..Default::default()
+        };
         state.select_code_agent(CodeAgent::Claude);
         assert_eq!(state.settings.code_agent, CodeAgent::Claude);
         assert!(state.models.iter().any(|m| m.id == "sonnet"));

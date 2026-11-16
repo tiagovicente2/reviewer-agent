@@ -168,6 +168,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .scroll_wide(true)
                 .images(move |src| imgs.get(src).cloned())
                 .build(k)
+                .key(format!("overview-md-{}", pr.pr_key()))
         });
 
     content = content.child(description_card);
@@ -279,7 +280,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
             .items_center()
             .child(content),
     )
-    .key("overview-scroll")
+    .key(format!("overview-scroll-{}", pr.pr_key()))
     .w_full()
     .h_full()
     .min_h(0.0)
