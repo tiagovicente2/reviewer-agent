@@ -11,15 +11,10 @@ use crate::state::{AppState, WorkspaceTab};
 use crate::view::{changes, mono_small, overview, review_tab, scroll_y, severity_pill, verdict_pill};
 
 pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
-    let title = if s.pr_loading
-        && let Some(key) = &s.selected_pr_key
-    {
-        key.replace('#', " #")
-    } else {
-        match &s.active_pr {
-            Some(pr) => format!("{} #{}", pr.repo, pr.pull_request_number),
-            None => "Reviewer Agent".to_string(),
-        }
+    let title = match (&s.active_pr, &s.selected_pr_key) {
+        (Some(pr), _) => format!("{} #{}", pr.repo, pr.pull_request_number),
+        (None, Some(key)) => key.replace('#', " #"),
+        (None, None) => "Reviewer Agent".to_string(),
     };
 
     let is_generating = s.review_generating_key.is_some();
@@ -121,22 +116,124 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &k.c;
 
     if s.pr_loading && s.active_pr.is_none() {
+        let title = s
+            .selected_pr_summary
+            .as_ref()
+            .map(|p| p.title.clone())
+            .or_else(|| s.selected_pr_key.clone())
+            .unwrap_or_else(|| "Loading pull request...".to_string());
+        let subtitle_author = s
+            .selected_pr_summary
+            .as_ref()
+            .map(|p| format!("@{}", p.author))
+            .unwrap_or_else(|| "Fetching details...".to_string());
+        let is_draft = s
+            .selected_pr_summary
+            .as_ref()
+            .is_some_and(|p| p.is_draft);
+
+        let selected_tab = match s.active_tab {
+            WorkspaceTab::Overview => Some(0),
+            WorkspaceTab::Changes => Some(1),
+            WorkspaceTab::Review => Some(2),
+        };
+        let tab_labels = [
+            "Overview".to_string(),
+            "Changes".to_string(),
+            "AI Review".to_string(),
+        ];
+        let tab_switcher = SegmentedControl::new(&tab_labels, selected_tab)
+            .label("Workspace view")
+            .width(Some(320.0))
+            .on_pick(|s: &mut AppState, idx, _| {
+                s.active_tab = match idx {
+                    0 => WorkspaceTab::Overview,
+                    2 => WorkspaceTab::Review,
+                    _ => WorkspaceTab::Changes,
+                };
+            })
+            .build(k)
+            .key("workspace-tabs-loading");
+
+        let subheader = col()
+            .key("pr-subheader-loading")
+            .w_full()
+            .px(16.0)
+            .py(10.0)
+            .gap(8.0)
+            .fill(c.layer_01)
+            .border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak)
+            .child(
+                row()
+                    .w_full()
+                    .gap(12.0)
+                    .center_y()
+                    .justify_between()
+                    .child(
+                        text(title)
+                            .font(k.ty.body_medium)
+                            .color(c.text_base)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(tab_switcher),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Badge::new(if is_draft { "DRAFT" } else { "OPEN" })
+                            .variant(if is_draft {
+                                BadgeVariant::Subtle
+                            } else {
+                                BadgeVariant::Neutral
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        text(subtitle_author)
+                            .font(k.ty.small_medium)
+                            .color(c.text_muted),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(icon(&icons::REFRESH, 12.0).color(c.info.fg))
+                            .child(
+                                text("Loading PR details & diff from GitHub...")
+                                    .font(k.ty.small)
+                                    .color(c.info.fg),
+                            ),
+                    ),
+            );
+
+        let body = match s.active_tab {
+            WorkspaceTab::Overview => overview::loading_view(k),
+            WorkspaceTab::Changes => changes::loading_view(k),
+            WorkspaceTab::Review => col()
+                .w_full()
+                .h_full()
+                .center()
+                .gap(8.0)
+                .child(
+                    text("Loading pull request details...")
+                        .font(k.ty.body_medium)
+                        .color(c.text_muted),
+                ),
+        };
+
         return col()
             .key("workspace-loading")
             .w_full()
             .h_full()
-            .center()
-            .gap(8.0)
-            .child(
-                text("Loading pull request details and unified diff...")
-                    .font(k.ty.body_medium)
-                    .color(c.text_base),
-            )
-            .child(
-                text("Fetching metadata via GitHub CLI (`gh`).")
-                    .font(k.ty.small)
-                    .color(c.text_muted),
-            );
+            .min_h(0.0)
+            .fill(c.bg_base)
+            .child(subheader)
+            .child(body.grow(1.0).min_h(0.0));
     }
 
     let Some(pr) = &s.active_pr else {
@@ -412,21 +509,31 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .fill(c.bg_base)
         .child(subheader);
 
-    if s.pr_loading {
-        let target = s.selected_pr_key.as_deref().unwrap_or("pull request");
+    if s.pr_loading || s.diff_loading {
+        let msg = if s.pr_loading {
+            format!(
+                "Refreshing {} from GitHub...",
+                s.selected_pr_key.as_deref().unwrap_or("pull request")
+            )
+        } else {
+            format!(
+                "Loading unified diff for {}...",
+                s.selected_pr_key.as_deref().unwrap_or("pull request")
+            )
+        };
         root = root.child(
             row()
                 .key("workspace-pr-loading-banner")
                 .w_full()
                 .px(16.0)
-                .py(8.0)
+                .py(6.0)
                 .gap(8.0)
                 .center_y()
                 .fill(c.info.bg)
                 .border_sides([0.0, 0.0, 1.0, 0.0], c.info.border)
-                .child(icon(&icons::REFRESH, 14.0).color(c.info.fg))
+                .child(icon(&icons::REFRESH, 13.0).color(c.info.fg))
                 .child(
-                    text(format!("Loading {target} from GitHub..."))
+                    text(msg)
                         .font(k.ty.small_medium)
                         .color(c.info.fg),
                 ),

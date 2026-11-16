@@ -126,6 +126,50 @@ pub fn default_model_for_agent(agent: CodeAgent) -> &'static str {
     agent.default_model()
 }
 
+pub fn list_available_models_preview(agent: CodeAgent) -> ModelListResult {
+    match agent {
+        CodeAgent::Claude => list_available_models(CodeAgent::Claude),
+        CodeAgent::Pi => {
+            let mut models = Vec::new();
+            let pi_settings = home_dir().join(".pi/agent/settings.json");
+            if let Ok(raw) = fs::read_to_string(pi_settings)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && let (Some(prov), Some(model)) = (
+                    val.get("defaultProvider").and_then(|v| v.as_str()),
+                    val.get("defaultModel").and_then(|v| v.as_str()),
+                )
+            {
+                let full = format!("{prov}/{model}");
+                models.push(ModelOption {
+                    id: full.clone(),
+                    label: format!("{full} (default)"),
+                    provider: Some(prov.to_string()),
+                });
+            }
+            if !models.iter().any(|m| m.id == "pi-agent") {
+                models.push(ModelOption {
+                    id: "pi-agent".into(),
+                    label: "pi-agent (default)".into(),
+                    provider: Some("pi".into()),
+                });
+            }
+            ModelListResult {
+                models,
+                warning: None,
+            }
+        }
+        CodeAgent::Opencode => ModelListResult {
+            models: vec![ModelOption {
+                id: "opencode/default".into(),
+                label: "Default (opencode/default)".into(),
+                provider: Some("opencode".into()),
+            }],
+            warning: None,
+        },
+        CodeAgent::Codex => list_available_models(CodeAgent::Codex),
+    }
+}
+
 pub fn list_available_models(agent: CodeAgent) -> ModelListResult {
     match agent {
         CodeAgent::Claude => ModelListResult {

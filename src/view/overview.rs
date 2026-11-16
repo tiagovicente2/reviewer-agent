@@ -5,7 +5,79 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::state::{AppState, WorkspaceTab, paths_match};
-use crate::view::{mono_small, scroll_y, severity_pill, verdict_pill};
+use crate::view::{mono_small, scroll_y, severity_pill, skeleton_bar, verdict_pill};
+
+pub fn loading_view(k: &Kit) -> El {
+    let c = &k.c;
+    let desc_card = col()
+        .key("overview-loading-desc")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(icon(&icons::FILE_DOCUMENT, 14.0).color(c.icon_muted))
+                        .child(
+                            text("Pull Request Description")
+                                .font(k.ty.ui_medium)
+                                .color(c.text_base),
+                        ),
+                )
+                .child(
+                    text("Loading metadata from GitHub...")
+                        .font(k.ty.small)
+                        .color(c.text_muted),
+                ),
+        )
+        .child(skeleton_bar(k, Some(180.0), 16.0))
+        .child(skeleton_bar(k, None, 12.0))
+        .child(skeleton_bar(k, Some(520.0), 12.0))
+        .child(skeleton_bar(k, Some(410.0), 12.0))
+        .child(skeleton_bar(k, Some(300.0), 12.0));
+
+    let files_card = col()
+        .key("overview-loading-files")
+        .w_full()
+        .padding(16.0)
+        .gap(10.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(
+            text("Changed Files")
+                .font(k.ty.ui_medium)
+                .color(c.text_base),
+        )
+        .child(skeleton_bar(k, None, 32.0))
+        .child(skeleton_bar(k, None, 32.0))
+        .child(skeleton_bar(k, None, 32.0));
+
+    scroll_y(
+        col().w_full().items_center().child(
+            col()
+                .w_full()
+                .max_w(920.0)
+                .padding(20.0)
+                .gap(16.0)
+                .child(desc_card)
+                .child(files_card),
+        ),
+    )
+    .key("overview-loading-scroll")
+    .w_full()
+    .h_full()
+    .min_h(0.0)
+}
 
 pub fn view(s: &AppState, k: &Kit) -> El {
     let c = &k.c;

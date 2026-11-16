@@ -164,3 +164,16 @@ pub fn verdict_pill(k: &Kit, verdict: VerdictRecommendation) -> El {
 pub fn subtle_badge(k: &Kit, label: impl Into<String>) -> El {
     Badge::new(label).variant(BadgeVariant::Neutral).build(k)
 }
+
+pub fn skeleton_bar(k: &Kit, width: Option<f32>, height: f32) -> El {
+    let mut b = row()
+        .h(height)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02)
+        .border(0.5, k.c.border_weak);
+    b = match width {
+        Some(w) => b.w(w),
+        None => b.w_full(),
+    };
+    b
+}

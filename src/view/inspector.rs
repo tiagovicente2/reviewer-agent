@@ -5,7 +5,7 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::state::{find_file_index, AppState, FileMeta, InspectorTab, WorkspaceTab};
-use crate::view::{mono_small, scroll_y, severity_pill};
+use crate::view::{mono_small, scroll_y, severity_pill, skeleton_bar};
 
 fn file_node_label(n: &FileNode<FileMeta>) -> &str {
     &n.name
@@ -19,7 +19,12 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .as_ref()
         .map(|r| r.findings.len())
         .unwrap_or(0);
-    let files_len = s.diff.files().len();
+    let files_len = s.diff.files().len().max(
+        s.active_pr
+            .as_ref()
+            .map(|p| p.changed_files_count)
+            .unwrap_or(0),
+    );
 
     let tab_labels = [
         format!("Files {files_len}"),
@@ -71,7 +76,25 @@ pub fn view(s: &AppState, k: &Kit) -> El {
 fn render_files_tab(s: &AppState, k: &Kit) -> El {
     let c = k.c;
 
-    if s.diff.files().is_empty() {
+    let has_pr_files = s.active_pr.as_ref().is_some_and(|p| !p.files.is_empty());
+    if s.diff.files().is_empty() && !has_pr_files {
+        if s.pr_loading || s.diff_loading {
+            return col()
+                .key("inspector-files-loading")
+                .w_full()
+                .h_full()
+                .padding(14.0)
+                .gap(8.0)
+                .child(
+                    text("Loading changed files...")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted),
+                )
+                .child(skeleton_bar(k, None, 20.0))
+                .child(skeleton_bar(k, Some(190.0), 20.0))
+                .child(skeleton_bar(k, Some(220.0), 20.0))
+                .child(skeleton_bar(k, Some(170.0), 20.0));
+        }
         return col()
             .w_full()
             .h_full()
@@ -105,6 +128,8 @@ fn render_files_tab(s: &AppState, k: &Kit) -> El {
         if let Some(file_idx) = find_file_index(s.diff.files(), id) {
             s.active_tab = WorkspaceTab::Changes;
             s.diff.scroll_to_file(file_idx, tx);
+        } else if s.diff_loading {
+            s.active_tab = WorkspaceTab::Changes;
         }
     })
     .build(s, k)

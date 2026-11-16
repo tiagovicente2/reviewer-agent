@@ -8,6 +8,7 @@ use rune_theme_opencode::icons;
 
 use crate::model::{InboxFilter, ReviewRequestType, SearchMode};
 use crate::state::{ActiveModal, AppState, Screen};
+use crate::view::skeleton_bar;
 
 pub fn view(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
@@ -161,7 +162,9 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .child(filter_seg);
 
     // 4. Footer status bar (Auth status + Agent + Settings + Error log)
-    let auth_label = if s.auth.authenticated {
+    let auth_label = if s.auth_loading {
+        "Checking GitHub...".to_string()
+    } else if s.auth.authenticated {
         format!(
             "@{}",
             s.auth.username.as_deref().unwrap_or("authenticated")
@@ -187,14 +190,18 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                         .center_y()
                         .child(
                             icon(
-                                if s.auth.authenticated {
+                                if s.auth_loading {
+                                    &icons::REFRESH
+                                } else if s.auth.authenticated {
                                     &icons::CIRCLE_CHECK
                                 } else {
                                     &icons::WARNING
                                 },
                                 13.0,
                             )
-                            .color(if s.auth.authenticated {
+                            .color(if s.auth_loading {
+                                c.text_muted
+                            } else if s.auth.authenticated {
                                 c.success.fg
                             } else {
                                 c.warning.fg
@@ -253,10 +260,43 @@ pub fn view(s: &AppState, k: &Kit) -> El {
 
     let prs = s.filtered_prs();
     if prs.is_empty() {
-        if !(s.inbox_loading || s.search_loading)
-            && s.search_results.is_none()
-            && let Some(err) = &s.inbox_error
-        {
+        if s.inbox_loading || s.search_loading {
+            let mut skeleton = col()
+                .key("inbox-loading-skeleton")
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .px(4.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::REFRESH, 12.0).color(c.text_muted))
+                        .child(
+                            text(if s.search_loading {
+                                "Searching GitHub..."
+                            } else {
+                                "Loading pull requests from GitHub..."
+                            })
+                            .font(k.ty.small)
+                            .color(c.text_muted),
+                        ),
+                );
+            for i in 0..5 {
+                skeleton = skeleton.child(
+                    col()
+                        .key(format!("inbox-skel-{i}"))
+                        .w_full()
+                        .padding(10.0)
+                        .gap(6.0)
+                        .radius(k.radius.md)
+                        .fill(c.layer_01)
+                        .border(0.5, c.border_weak)
+                        .child(skeleton_bar(k, None, 11.0))
+                        .child(skeleton_bar(k, Some(150.0), 9.0)),
+                );
+            }
+            sb = sb.child(skeleton);
+        } else if s.search_results.is_none() && let Some(err) = &s.inbox_error {
             let err_box = col()
                 .key("inbox-error")
                 .w_full()
@@ -282,9 +322,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 );
             sb = sb.child(err_box);
         } else {
-            let empty_msg = if s.inbox_loading || s.search_loading {
-                "Loading pull requests from GitHub..."
-            } else if !s.auth.authenticated {
+            let empty_msg = if !s.auth.authenticated {
                 "Sign in with GitHub CLI (`gh auth login`) to load review requests."
             } else {
                 "No pull requests match the current filter."
@@ -301,6 +339,22 @@ pub fn view(s: &AppState, k: &Kit) -> El {
             sb = sb.child(empty_box);
         }
     } else {
+        if s.search_loading {
+            sb = sb.child(
+                row()
+                    .key("inbox-searching-pill")
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .radius(k.radius.sm)
+                    .fill(c.info.bg)
+                    .border(0.5, c.info.border)
+                    .center_y()
+                    .child(icon(&icons::REFRESH, 12.0).color(c.info.fg))
+                    .child(text("Searching GitHub...").font(k.ty.small).color(c.info.fg)),
+            );
+        }
         for pr in prs {
             let pr_key = pr.key();
             let repo = pr.repo.clone();

@@ -12,13 +12,13 @@ use rune_kit::{FileNode, FileTree, TreeModel};
 
 use crate::agent::{
     default_model_for_agent, generate_review_streaming_cancellable, list_agent_availability,
-    list_available_models,
+    list_available_models, list_available_models_preview,
 };
 use crate::github::{
     check_auth_status, extract_markdown_image_urls, fetch_github_asset_bytes,
-    get_pull_request_for_review, list_review_requests, publish_finding, publish_inline_comment,
-    rewrite_github_asset_urls, search_pull_requests, start_github_login_streaming, submit_review,
-    SubmitReviewOutcome,
+    get_pull_request_details, get_pull_request_diff_with_fallback, list_review_requests,
+    publish_finding, publish_inline_comment, rewrite_github_asset_urls, search_pull_requests,
+    start_github_login_streaming, submit_review, SubmitReviewOutcome,
 };
 use crate::model::{
     AgentAvailability, AppSettings, CacheStats, ChangedFile, CodeAgent,
@@ -148,11 +148,8 @@ pub enum InlineComposerTarget {
 }
 
 pub enum BackgroundMsg {
-    Bootstrapped {
-        auth: GitHubAuthState,
+    StartupMetaLoaded {
         agents: Vec<AgentAvailability>,
-        models: ModelListResult,
-        prs: Result<Vec<GitHubPullRequestSummary>, String>,
         cache_stats: CacheStats,
     },
     AuthChecked(GitHubAuthState),
@@ -170,11 +167,17 @@ pub enum BackgroundMsg {
         query: String,
         result: Result<Vec<GitHubPullRequestSummary>, String>,
     },
-    PrLoaded {
+    PrDetailsLoaded {
         repo: String,
         number: u64,
         result: Result<GitHubPullRequestDetails, String>,
         saved_review: Option<GeneratedReview>,
+    },
+    PrDiffLoaded {
+        repo: String,
+        number: u64,
+        diff: String,
+        diff_error: Option<String>,
     },
     ReviewProgress {
         gen_id: u64,
@@ -250,12 +253,16 @@ pub struct AppState {
     pub search_mode: SearchMode,
     pub search_edit: TextEdit,
     pub selected_pr_key: Option<String>,
+    pub selected_pr_summary: Option<GitHubPullRequestSummary>,
 
     // Active Pull Request & Diff
     pub pr_loading: bool,
+    pub diff_loading: bool,
     pub pr_error: Option<String>,
     pub active_pr: Option<GitHubPullRequestDetails>,
     pub diff: DiffState,
+    pub pending_diff: Option<(String, String, Option<String>)>,
+    pub parsed_diff_cache: HashMap<String, Vec<FileDiff>>,
     pub file_tree: TreeModel<FileNode<FileMeta>>,
     pub image_cache: Option<ImageCache>,
     pub loaded_images: HashMap<String, Image>,
@@ -305,7 +312,7 @@ impl Default for AppState {
             Screen::Onboarding
         };
 
-        let initial_models = list_available_models(settings.code_agent);
+        let initial_models = list_available_models_preview(settings.code_agent);
         let settings_export_dir_edit = TextEdit::new(
             settings
                 .review_export_directory
@@ -355,11 +362,15 @@ impl Default for AppState {
             search_mode: SearchMode::Smart,
             search_edit: TextEdit::new(""),
             selected_pr_key: None,
+            selected_pr_summary: None,
 
             pr_loading: false,
+            diff_loading: false,
             pr_error: None,
             active_pr: None,
             diff: DiffState::default(),
+            pending_diff: None,
+            parsed_diff_cache: HashMap::new(),
             file_tree: FileTree::new().build(std::iter::empty::<(&str, FileMeta)>()),
             image_cache: None,
             loaded_images: HashMap::new(),
@@ -385,7 +396,7 @@ impl Default for AppState {
             modal: ActiveModal::None,
             toasts: Vec::new(),
             next_toast_id: 1,
-            cache_stats: load_cache_stats(),
+            cache_stats: CacheStats::default(),
             error_log: Vec::new(),
             next_error_id: 1,
 
@@ -453,24 +464,47 @@ impl AppState {
         }
         self.auth_loading = true;
         self.inbox_loading = true;
+        self.models_loading = true;
         let active_agent = self.settings.code_agent;
-        self.spawn_bg(move |tx, waker| {
+
+        // 1. Check GitHub auth independently
+        self.spawn_bg(|tx, waker| {
             let auth = check_auth_status();
+            let _ = tx.send(BackgroundMsg::AuthChecked(auth));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+
+        // 2. Load local agent availability + cache stats off the UI thread
+        self.spawn_bg(|tx, waker| {
             let agents = list_agent_availability();
-            let models = list_available_models(active_agent);
-            let prs = if auth.authenticated {
-                list_review_requests()
-            } else {
-                Ok(Vec::new())
-            };
             let cache_stats = load_cache_stats();
-            let _ = tx.send(BackgroundMsg::Bootstrapped {
-                auth,
+            let _ = tx.send(BackgroundMsg::StartupMetaLoaded {
                 agents,
-                models,
-                prs,
                 cache_stats,
             });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+
+        // 3. Populate full CLI models concurrently
+        self.spawn_bg(move |tx, waker| {
+            let result = list_available_models(active_agent);
+            let _ = tx.send(BackgroundMsg::ModelsLoaded {
+                agent: active_agent,
+                result,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+
+        // 4. Fetch PR review inbox directly without waiting for auth/models CLI checks
+        self.spawn_bg(|tx, waker| {
+            let res = list_review_requests();
+            let _ = tx.send(BackgroundMsg::InboxLoaded(res));
             if let Some(w) = waker {
                 w();
             }
@@ -509,24 +543,29 @@ impl AppState {
 
     pub fn select_pull_request(&mut self, repo: &str, number: u64, force_refresh: bool) {
         let key = format!("{repo}#{number}");
-        self.selected_pr_key = Some(key);
+        self.selected_pr_key = Some(key.clone());
+        self.selected_pr_summary = self
+            .search_results
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .chain(self.inbox_prs.iter())
+            .find(|p| p.repo == repo && p.number == number)
+            .cloned();
         self.pr_error = None;
+        self.pending_diff = None;
         self.inline_composer = None;
         self.review_finding_edit = None;
         self.review_generation_error = None;
 
         if !force_refresh && !self.is_headless_scene {
             let inbox_updated_at = self
-                .search_results
-                .as_deref()
-                .unwrap_or(&self.inbox_prs)
-                .iter()
-                .find(|p| p.repo == repo && p.number == number)
-                .map(|p| p.updated_at.clone());
+                .selected_pr_summary
+                .as_ref()
+                .map(|p| p.updated_at.as_str());
 
             let cache = PullRequestCache::default();
-            if let Some(mut cached) =
-                cache.get_fresh_details_if_cached(repo, number, inbox_updated_at.as_deref())
+            if let Some(mut cached) = cache.get_fresh_details_if_cached(repo, number, inbox_updated_at)
                 && (!cached.diff.is_empty() || cached.changed_files_count == 0)
             {
                 cached.body =
@@ -543,40 +582,97 @@ impl AppState {
                         r
                     });
                 self.pr_loading = false;
+                self.diff_loading = false;
                 self.apply_loaded_pr(cached, saved_review);
                 self.cache_stats = load_cache_stats();
                 return;
             }
         }
 
+        let switching_pr = self.active_pr.as_ref().map(|p| p.pr_key()) != Some(key);
+        if switching_pr {
+            self.active_pr = None;
+            self.active_review = None;
+            let current_mode = self.diff.mode();
+            let current_wrap = self.diff.wrap();
+            self.diff = DiffState::new(Vec::new());
+            self.diff.set_mode(current_mode);
+            self.diff.set_wrap(current_wrap);
+            self.rebuild_file_tree();
+        }
+
         self.pr_loading = true;
+        self.diff_loading = true;
         let repo_owned = repo.to_string();
         self.spawn_bg(move |tx, waker| {
-            let result = get_pull_request_for_review(&repo_owned, number, force_refresh);
-            let saved_review = match &result {
-                Ok(details) => {
-                    let store = ReviewStore::default();
-                    store
-                        .get_saved_review(&details.repo, details.pull_request_number, &details.head_sha)
-                        .or_else(|| {
-                            store.get_latest_review_for_pr(&details.repo, details.pull_request_number)
-                        })
-                        .map(|mut r| {
-                            r.findings =
-                                reconcile_published_findings(&r.findings, &details.review_threads);
-                            r
-                        })
+            let mut details_opt: Option<GitHubPullRequestDetails> = None;
+            let mut diff_out: (String, Option<String>) = (String::new(), None);
+
+            std::thread::scope(|scope| {
+                let h_det = scope.spawn(|| {
+                    let result = get_pull_request_details(&repo_owned, number);
+                    let saved_review = match &result {
+                        Ok(details) => {
+                            let store = ReviewStore::default();
+                            store
+                                .get_saved_review(
+                                    &details.repo,
+                                    details.pull_request_number,
+                                    &details.head_sha,
+                                )
+                                .or_else(|| {
+                                    store.get_latest_review_for_pr(
+                                        &details.repo,
+                                        details.pull_request_number,
+                                    )
+                                })
+                                .map(|mut r| {
+                                    r.findings = reconcile_published_findings(
+                                        &r.findings,
+                                        &details.review_threads,
+                                    );
+                                    r
+                                })
+                        }
+                        Err(_) => None,
+                    };
+                    let _ = tx.send(BackgroundMsg::PrDetailsLoaded {
+                        repo: repo_owned.clone(),
+                        number,
+                        result: result.clone(),
+                        saved_review,
+                    });
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                    result
+                });
+
+                let h_diff = scope.spawn(|| {
+                    let (diff, diff_error) =
+                        get_pull_request_diff_with_fallback(&repo_owned, number);
+                    let _ = tx.send(BackgroundMsg::PrDiffLoaded {
+                        repo: repo_owned.clone(),
+                        number,
+                        diff: diff.clone(),
+                        diff_error: diff_error.clone(),
+                    });
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                    (diff, diff_error)
+                });
+
+                if let Ok(Ok(details)) = h_det.join() {
+                    details_opt = Some(details);
                 }
-                Err(_) => None,
-            };
-            let _ = tx.send(BackgroundMsg::PrLoaded {
-                repo: repo_owned,
-                number,
-                result,
-                saved_review,
+                diff_out = h_diff.join().unwrap_or_default();
             });
-            if let Some(w) = waker {
-                w();
+
+            if let Some(mut details) = details_opt {
+                details.diff = diff_out.0;
+                details.diff_error = diff_out.1;
+                let _ = PullRequestCache::default().save_details(&details);
             }
         });
     }
@@ -787,42 +883,12 @@ impl AppState {
         while let Ok(msg) = self.bg_rx.try_recv() {
             changed = true;
             match msg {
-                BackgroundMsg::Bootstrapped {
-                    auth,
+                BackgroundMsg::StartupMetaLoaded {
                     agents,
-                    models,
-                    prs,
                     cache_stats,
                 } => {
-                    self.auth_loading = false;
-                    self.inbox_loading = false;
-                    self.auth = auth;
                     self.agents = agents;
-                    self.models = models.models;
-                    self.models_warning = models.warning;
                     self.cache_stats = cache_stats;
-
-                    match prs {
-                        Ok(list) => {
-                            self.inbox_error = None;
-                            self.inbox_prs = list;
-                            if self.active_pr.is_none() && !self.inbox_prs.is_empty() {
-                                let first = self.inbox_prs[0].clone();
-                                self.select_pull_request(&first.repo, first.number, false);
-                            }
-                        }
-                        Err(err) => {
-                            self.inbox_prs.clear();
-                            self.inbox_error = Some(err.clone());
-                            self.log_error("Inbox fetch", &err);
-                            self.push_toast(
-                                Tone::Error,
-                                "Failed to load PR inbox",
-                                Some(err),
-                                tx,
-                            );
-                        }
-                    }
                 }
                 BackgroundMsg::AuthChecked(auth) => {
                     self.auth_loading = false;
@@ -830,7 +896,9 @@ impl AppState {
                     self.auth = auth;
                     if became_authed {
                         self.login_output.clear();
-                        self.refresh_inbox();
+                        if self.inbox_prs.is_empty() && !self.inbox_loading {
+                            self.refresh_inbox();
+                        }
                     }
                 }
                 BackgroundMsg::AuthLoginLine(line) => {
@@ -861,6 +929,13 @@ impl AppState {
                         Ok(list) => {
                             self.inbox_error = None;
                             self.inbox_prs = list;
+                            if self.selected_pr_key.is_none()
+                                && self.active_pr.is_none()
+                                && !self.inbox_prs.is_empty()
+                            {
+                                let first = self.inbox_prs[0].clone();
+                                self.select_pull_request(&first.repo, first.number, false);
+                            }
                         }
                         Err(err) => {
                             self.inbox_error = Some(err.clone());
@@ -886,7 +961,7 @@ impl AppState {
                         }
                     }
                 }
-                BackgroundMsg::PrLoaded {
+                BackgroundMsg::PrDetailsLoaded {
                     repo,
                     number,
                     result,
@@ -898,12 +973,20 @@ impl AppState {
                     }
                     self.pr_loading = false;
                     match result {
-                        Ok(details) => {
+                        Ok(mut details) => {
                             self.pr_error = None;
+                            if let Some((p_key, p_diff, p_err)) = self.pending_diff.take()
+                                && p_key == key
+                            {
+                                details.diff = p_diff;
+                                details.diff_error = p_err;
+                                self.diff_loading = false;
+                            }
                             self.apply_loaded_pr(details, saved_review);
                             self.cache_stats = load_cache_stats();
                         }
                         Err(err) => {
+                            self.diff_loading = false;
                             self.pr_error = Some(err.clone());
                             self.log_error(format!("Load {key}"), &err);
                             self.push_toast(
@@ -913,6 +996,54 @@ impl AppState {
                                 tx,
                             );
                         }
+                    }
+                }
+                BackgroundMsg::PrDiffLoaded {
+                    repo,
+                    number,
+                    diff,
+                    diff_error,
+                } => {
+                    let key = format!("{repo}#{number}");
+                    if self.selected_pr_key.as_deref() != Some(&key) {
+                        continue;
+                    }
+                    self.diff_loading = false;
+                    let matching_active = self
+                        .active_pr
+                        .as_ref()
+                        .is_some_and(|p| p.pr_key() == key);
+                    if matching_active {
+                        let parsed_files = if diff.is_empty() {
+                            Vec::new()
+                        } else if let Some(head_key) = self.active_pr.as_ref().map(|p| p.head_key())
+                            && let Some(cached) = self.parsed_diff_cache.get(&head_key)
+                        {
+                            cached.clone()
+                        } else {
+                            diff::parse(&diff)
+                        };
+                        if let Some(pr) = &mut self.active_pr {
+                            let head_key = pr.head_key();
+                            pr.diff = diff;
+                            pr.diff_error = diff_error;
+                            if self.parsed_diff_cache.len() >= 16 {
+                                self.parsed_diff_cache.clear();
+                            }
+                            self.parsed_diff_cache
+                                .insert(head_key, parsed_files.clone());
+                        }
+                        let current_mode = self.diff.mode();
+                        let current_wrap = self.diff.wrap();
+                        let mut new_diff = DiffState::new(parsed_files);
+                        new_diff.set_mode(current_mode);
+                        new_diff.set_wrap(current_wrap);
+                        self.diff = new_diff;
+                        self.rebuild_file_tree();
+                        self.rebuild_diff_annotations();
+                        self.cache_stats = load_cache_stats();
+                    } else {
+                        self.pending_diff = Some((key, diff, diff_error));
                     }
                 }
                 BackgroundMsg::ReviewProgress {
@@ -1167,7 +1298,22 @@ impl AppState {
         saved_review: Option<GeneratedReview>,
     ) {
         self.request_pr_images(&details.body);
-        let parsed_files = diff::parse(&details.diff);
+        let parsed_files = if !details.diff.is_empty() {
+            let head_key = details.head_key();
+            if let Some(cached) = self.parsed_diff_cache.get(&head_key) {
+                cached.clone()
+            } else {
+                let parsed = diff::parse(&details.diff);
+                if self.parsed_diff_cache.len() >= 16 {
+                    self.parsed_diff_cache.clear();
+                }
+                self.parsed_diff_cache.insert(head_key, parsed.clone());
+                parsed
+            }
+        } else {
+            Vec::new()
+        };
+
         let current_mode = self.diff.mode();
         let current_wrap = self.diff.wrap();
 
@@ -1349,35 +1495,67 @@ impl AppState {
     }
 
     pub fn rebuild_file_tree(&mut self) {
-        let files = self.diff.files();
-        let entries: Vec<(String, FileMeta)> = files
-            .iter()
-            .enumerate()
-            .map(|(idx, f)| {
-                let path = f.path().to_string();
-                let (additions, deletions) = (f.additions() as u32, f.deletions() as u32);
-                let findings_count = self
-                    .active_review
-                    .as_ref()
-                    .map(|r| {
-                        r.findings
-                            .iter()
-                            .filter(|finding| paths_match(&finding.file_path, &path))
-                            .count()
-                    })
-                    .unwrap_or(0);
-                (
-                    path.clone(),
-                    FileMeta {
-                        path,
-                        file_idx: idx,
-                        additions,
-                        deletions,
-                        findings_count,
-                    },
-                )
-            })
-            .collect();
+        let diff_files = self.diff.files();
+        let entries: Vec<(String, FileMeta)> = if !diff_files.is_empty() {
+            diff_files
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    let path = f.path().to_string();
+                    let (additions, deletions) = (f.additions() as u32, f.deletions() as u32);
+                    let findings_count = self
+                        .active_review
+                        .as_ref()
+                        .map(|r| {
+                            r.findings
+                                .iter()
+                                .filter(|finding| paths_match(&finding.file_path, &path))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    (
+                        path.clone(),
+                        FileMeta {
+                            path,
+                            file_idx: idx,
+                            additions,
+                            deletions,
+                            findings_count,
+                        },
+                    )
+                })
+                .collect()
+        } else if let Some(pr) = &self.active_pr {
+            pr.files
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    let path = f.path.clone();
+                    let findings_count = self
+                        .active_review
+                        .as_ref()
+                        .map(|r| {
+                            r.findings
+                                .iter()
+                                .filter(|finding| paths_match(&finding.file_path, &path))
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    (
+                        path.clone(),
+                        FileMeta {
+                            path,
+                            file_idx: idx,
+                            additions: f.additions,
+                            deletions: f.deletions,
+                            findings_count,
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         self.file_tree =
             FileTree::new().build(entries.iter().map(|(p, m)| (p.as_str(), m.clone())));
@@ -1607,6 +1785,9 @@ impl AppState {
         self.inbox_loading = false;
         self.inbox_error = None;
         self.pr_loading = false;
+        self.diff_loading = false;
+        self.pending_diff = None;
+        self.selected_pr_summary = None;
         self.pr_error = None;
         self.review_generation_error = None;
         self.review_cancel_flag = None;
@@ -1985,6 +2166,22 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
                 self.review_generating_key = Some("anomalyco/rune#142".into());
                 self.review_stream_bytes = 4_820;
                 self.activity_drawer_open = true;
+            }
+            "loading" => {
+                self.selected_pr_summary = self.inbox_prs.first().cloned();
+                self.inbox_prs.clear();
+                self.inbox_loading = true;
+                self.auth_loading = true;
+                self.auth.authenticated = false;
+                self.auth.username = None;
+                self.active_pr = None;
+                self.active_review = None;
+                self.diff = DiffState::new(Vec::new());
+                self.rebuild_file_tree();
+                self.pr_loading = true;
+                self.diff_loading = true;
+                self.active_tab = WorkspaceTab::Overview;
+                self.inspector_tab = InspectorTab::Files;
             }
             "settings" => {
                 self.screen = Screen::Settings;

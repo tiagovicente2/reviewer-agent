@@ -22,6 +22,7 @@ const SCENES: &[SceneDef] = &[
     ("composer", |s| s.load_demo_scene("composer")),
     ("review", |s| s.load_demo_scene("review")),
     ("generating", |s| s.load_demo_scene("generating")),
+    ("loading", |s| s.load_demo_scene("loading")),
     ("settings", |s| s.load_demo_scene("settings")),
     ("onboarding", |s| s.load_demo_scene("onboarding")),
 ];
@@ -188,6 +189,7 @@ mod tests {
                 "onboarding" => "onboarding-card",
                 "review" => "review-submit-card",
                 "generating" => "activity-drawer",
+                "loading" => "overview-loading-desc",
                 _ => "pr-subheader",
             };
             assert!(

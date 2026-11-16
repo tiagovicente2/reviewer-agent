@@ -789,7 +789,7 @@ pub fn get_pull_request_for_review(
     Ok(details)
 }
 
-fn get_pull_request_diff_with_fallback(
+pub fn get_pull_request_diff_with_fallback(
     repo: &str,
     pull_request_number: u64,
 ) -> (String, Option<String>) {

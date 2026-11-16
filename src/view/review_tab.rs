@@ -66,7 +66,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
             );
         }
 
-        return empty_col.child(
+        let mut action_row = row().gap(8.0).center_y().child(
             Button::new(if is_generating {
                 "Streaming Review..."
             } else {
@@ -82,6 +82,28 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
             .build(k)
             .key("empty-run-review-btn"),
         );
+
+        if is_generating {
+            if let Some(last) = s.review_transcript.last() {
+                empty_col = empty_col.child(
+                    text(format!("{} ({} bytes received)", last.text, s.review_stream_bytes))
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                );
+            }
+            action_row = action_row.child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
+                    .icon(k.glyph.close)
+                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.cancel_generate_review(tx))
+                    .build(k)
+                    .key("empty-cancel-review-btn"),
+            );
+        }
+
+        return empty_col.child(action_row);
     };
 
     let mut content = col()

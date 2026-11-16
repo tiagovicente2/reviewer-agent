@@ -9,7 +9,42 @@ use rune_theme_opencode::icons;
 use crate::model::{GitHubPullRequestReviewThread, ReviewFinding, Tone};
 use crate::policy::is_publishable_finding;
 use crate::state::{paths_match, AppState, InlineComposerTarget, WorkspaceTab};
-use crate::view::{mono_small, severity_colors, severity_pill};
+use crate::view::{mono_small, severity_colors, severity_pill, skeleton_bar};
+
+pub fn loading_view(k: &Kit) -> El {
+    let c = &k.c;
+    col()
+        .key("changes-loading-card")
+        .w_full()
+        .h_full()
+        .padding(20.0)
+        .gap(12.0)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::REFRESH, 14.0).color(c.info.fg))
+                .child(
+                    text("Loading unified diff from GitHub...")
+                        .font(k.ty.body_medium)
+                        .color(c.text_base),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .padding(14.0)
+                .gap(10.0)
+                .radius(k.radius.md)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(skeleton_bar(k, Some(280.0), 14.0))
+                .child(skeleton_bar(k, None, 11.0))
+                .child(skeleton_bar(k, Some(640.0), 11.0))
+                .child(skeleton_bar(k, Some(520.0), 11.0))
+                .child(skeleton_bar(k, Some(590.0), 11.0)),
+        )
+}
 
 pub fn view(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
@@ -102,6 +137,15 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         );
 
     if s.diff.files().is_empty() {
+        if s.diff_loading {
+            return col()
+                .key("diff-loading")
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .child(bar)
+                .child(loading_view(k).grow(1.0).min_h(0.0));
+        }
         let msg = if let Some(pr) = &s.active_pr {
             if let Some(err) = &pr.diff_error {
                 err.clone()
