@@ -92,6 +92,8 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .child(
                     col()
                         .gap(2.0)
+                        .grow(1.0)
+                        .min_w(0.0)
                         .child(
                             text("Welcome to Reviewer Agent")
                                 .font(k.ty.body_medium)
@@ -100,7 +102,8 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                         .child(
                             text("Native Rune pull request review workspace powered by your local coding agents.")
                                 .font(k.ty.small)
-                                .color(c.text_muted),
+                                .color(c.text_muted)
+                                .wrap(),
                         ),
                 ),
         )
@@ -159,11 +162,15 @@ fn render_github_step(s: &AppState, k: &Kit) -> El {
                 .radius(k.radius.md)
                 .fill(c.bg_base)
                 .border(1.0, c.border_weak)
+                .flex_wrap()
+                .gap(8.0)
                 .center_y()
                 .justify_between()
                 .child(
                     row()
                         .gap(8.0)
+                        .min_w(0.0)
+                        .shrink()
                         .center_y()
                         .child(icon(&icons::GITHUB, 18.0).color(c.icon_base))
                         .child(status_badge),
@@ -302,12 +309,16 @@ fn render_agent_step(s: &AppState, k: &Kit) -> El {
                     },
                 )
                 .hover(c.hover)
+                .gap(12.0)
                 .center_y()
                 .justify_between()
                 .on_press(move |s: &mut AppState| s.select_code_agent(agent))
                 .child(
                     col()
                         .gap(2.0)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
                         .child(
                             text(agent.label())
                                 .font(k.ty.ui_medium)
@@ -316,7 +327,8 @@ fn render_agent_step(s: &AppState, k: &Kit) -> El {
                         .child(
                             text(agent.description())
                                 .font(k.ty.small)
-                                .color(c.text_muted),
+                                .color(c.text_muted)
+                                .wrap(),
                         ),
                 )
                 .child(

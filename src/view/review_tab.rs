@@ -128,10 +128,13 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
             .border(1.0, c.warning.border)
             .center_y()
             .justify_between()
+            .flex_wrap()
             .child(
                 row()
                     .gap(8.0)
                     .center_y()
+                    .grow(1.0)
+                    .min_w(0.0)
                     .child(icon(&icons::WARNING, 16.0).color(c.warning.fg))
                     .child(
                         text(format!(
@@ -140,7 +143,10 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                             pr.short_head_sha()
                         ))
                         .font(k.ty.ui)
-                        .color(c.warning.fg),
+                        .color(c.warning.fg)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
                     ),
             )
             .child(
@@ -344,6 +350,8 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .w_full()
                 .center_y()
                 .justify_between()
+                .flex_wrap()
+                .gap(8.0)
                 .child(
                     row()
                         .gap(8.0)
@@ -364,7 +372,8 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                         "All actionable findings published or none pending".to_string()
                     })
                     .font(k.ty.small)
-                    .color(c.text_muted),
+                    .color(c.text_muted)
+                    .wrap(),
                 ),
         )
         .child(
@@ -456,6 +465,8 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         .w_full()
         .center_y()
         .justify_between()
+        .flex_wrap()
+        .gap(8.0)
         .child(
             text("Review Findings")
                 .font(k.ty.ui_medium)
@@ -464,7 +475,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         .child(
             SegmentedControl::new(&filter_labels, selected_filter)
                 .label("Filter findings")
-                .width(Some(440.0))
+                .fit()
                 .on_pick(|s: &mut AppState, idx, _| {
                     s.finding_filter = match idx {
                         1 => FindingFilter::Actionable,
@@ -634,11 +645,16 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
                     row()
                         .gap(8.0)
                         .center_y()
+                        .grow(1.0)
+                        .min_w(0.0)
                         .child(severity_pill(k, finding.severity))
                         .child(
                             text(finding.title.clone())
                                 .font(k.ty.ui_medium)
-                                .color(c.text_base),
+                                .color(c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
                         )
                         .child(
                             Badge::new(format!("{confidence_pct}%"))

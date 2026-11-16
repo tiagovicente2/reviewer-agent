@@ -42,8 +42,16 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
         let body = col()
             .w_full()
-            .padding(16.0)
-            .gap(16.0)
+            .min_w(0.0)
+            .px(16.0)
+            .pb(16.0)
+            .gap(12.0)
+            .child(
+                text(desc)
+                    .font(k.ty.body)
+                    .color(c.text_base)
+                    .wrap(),
+            )
             .child(
                 text("Explicit confirmation is required before publishing a formal GitHub review decision.")
                     .font(k.ty.ui)
@@ -54,6 +62,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 row()
                     .w_full()
                     .justify_end()
+                    .flex_wrap()
                     .gap(8.0)
                     .child(
                         Button::new("Cancel")
@@ -78,8 +87,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         Dialog::new("confirm-submit-review", format!("Submit {}?", event.label()))
             .open(true)
             .fit()
-            .width(440.0)
-            .description(desc)
+            .width(480.0)
             .child(body)
             .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
             .build(k, layer);
@@ -89,8 +97,16 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     if matches!(s.modal, ActiveModal::ConfirmClearCache) {
         let body = col()
             .w_full()
-            .padding(16.0)
-            .gap(16.0)
+            .min_w(0.0)
+            .px(16.0)
+            .pb(16.0)
+            .gap(12.0)
+            .child(
+                text("Cached pull requests and generated reviews will be removed.")
+                    .font(k.ty.body)
+                    .color(c.text_base)
+                    .wrap(),
+            )
             .child(
                 text(format!(
                     "This will delete {} cached PR details, {} diffs, and {} saved AI reviews from disk.",
@@ -106,6 +122,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 row()
                     .w_full()
                     .justify_end()
+                    .flex_wrap()
                     .gap(8.0)
                     .child(
                         Button::new("Cancel")
@@ -128,8 +145,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         Dialog::new("confirm-clear-cache", "Clear Local Cache?")
             .open(true)
             .fit()
-            .width(420.0)
-            .description("Cached pull requests and generated reviews will be removed.")
+            .width(460.0)
             .child(body)
             .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
             .build(k, layer);
@@ -145,8 +161,16 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
         let body = col()
             .w_full()
-            .padding(16.0)
+            .min_w(0.0)
+            .px(16.0)
+            .pb(16.0)
             .gap(12.0)
+            .child(
+                text("Appended to the system prompt for every AI review.")
+                    .font(k.ty.ui)
+                    .color(c.text_muted)
+                    .wrap(),
+            )
             .child(
                 col()
                     .w_full()
@@ -243,8 +267,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         Dialog::new("instruction-editor", title)
             .open(true)
             .fit()
-            .width(520.0)
-            .description("Appended to the system prompt for every AI review.")
+            .width(540.0)
             .child(body)
             .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
             .build(k, layer);
@@ -257,7 +280,8 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             list = list.child(
                 text("No errors recorded in this session.")
                     .font(k.ty.ui)
-                    .color(c.text_muted),
+                    .color(c.text_muted)
+                    .wrap(),
             );
         } else {
             for entry in &s.error_log {
@@ -275,10 +299,14 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 .w_full()
                                 .center_y()
                                 .justify_between()
+                                .gap(8.0)
                                 .child(
                                     text(entry.context.clone())
                                         .font(k.ty.ui_medium)
-                                        .color(c.danger.fg),
+                                        .color(c.danger.fg)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .wrap(),
                                 )
                                 .child(
                                     text(entry.timestamp.clone())
@@ -298,10 +326,18 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
         let body = col()
             .w_full()
-            .max_h(440.0)
+            .h_full()
+            .min_w(0.0)
             .min_h(0.0)
-            .padding(16.0)
-            .gap(12.0)
+            .px(16.0)
+            .pb(16.0)
+            .gap(10.0)
+            .child(
+                text("Diagnostic details from GitHub CLI and coding agent commands.")
+                    .font(k.ty.ui)
+                    .color(c.text_muted)
+                    .wrap(),
+            )
             .child(scroll_y(list).grow(1.0).min_h(0.0))
             .child(
                 row()
@@ -325,8 +361,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
         Dialog::new("error-log", "Session Error Log")
             .open(true)
-            .width(560.0)
-            .description("Diagnostic details from GitHub CLI and coding agent commands.")
+            .width(580.0)
             .child(body)
             .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
             .build(k, layer);
@@ -336,7 +371,9 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     if matches!(s.modal, ActiveModal::ConfirmDiscardSettings) {
         let body = col()
             .w_full()
-            .padding(16.0)
+            .min_w(0.0)
+            .px(16.0)
+            .pb(16.0)
             .gap(14.0)
             .child(
                 text("Your Markdown export folder edit has not been saved yet. Save it before returning to the workspace?")
@@ -348,6 +385,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 row()
                     .w_full()
                     .justify_end()
+                    .flex_wrap()
                     .gap(8.0)
                     .child(
                         Button::new("Stay")
@@ -386,8 +424,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         Dialog::new("confirm-discard-settings", "Unsaved Settings Changes")
             .open(true)
             .fit()
-            .width(460.0)
-            .description("Choose what to do with your pending changes.")
+            .width(480.0)
             .child(body)
             .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
             .build(k, layer);

@@ -63,7 +63,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
     };
     let color_seg = SegmentedControl::new(&["System", "Light", "Dark"], color_idx)
         .label("Theme color mode")
-        .width(Some(240.0))
+        .fit()
         .on_pick(|s: &mut AppState, idx, _| {
             s.settings.color_mode = match idx {
                 1 => ColorMode::Light,
@@ -163,7 +163,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                         text(reason_line.to_string())
                             .font(k.ty.small)
                             .color(c.text_muted)
-                            .truncate(),
+                            .wrap(),
                     ),
             )
             .child(status_badge);
@@ -559,17 +559,25 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                     .radius(k.radius.sm)
                     .fill(c.bg_base)
                     .border(1.0, c.border_weak)
+                    .flex_wrap()
+                    .gap(8.0)
                     .center_y()
                     .justify_between()
                     .child(
                         row()
                             .gap(8.0)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
                             .center_y()
                             .child(icon(&icons::GITHUB, 16.0).color(c.icon_base))
                             .child(
                                 text(gh_status_text)
                                     .font(k.ty.ui_medium)
-                                    .color(c.text_base),
+                                    .color(c.text_base)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap(),
                             ),
                     )
                     .child(
@@ -619,6 +627,8 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                     .child(
                         col()
                             .gap(2.0)
+                            .grow(1.0)
+                            .min_w(0.0)
                             .child(
                                 text("Cached PRs & Generated Reviews")
                                     .font(k.ty.ui_medium)
@@ -632,7 +642,8 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                                     s.cache_stats.generated_reviews
                                 ))
                                 .font(k.ty.small)
-                                .color(c.text_muted),
+                                .color(c.text_muted)
+                                .wrap(),
                             ),
                     )
                     .child(
@@ -694,12 +705,15 @@ fn section_card(k: &Kit, key: &str, title: &str, subtitle: &str, body: El) -> El
         .border(1.0, c.border_weak)
         .child(
             col()
+                .w_full()
+                .min_w(0.0)
                 .gap(2.0)
-                .child(text(title.to_string()).font(k.ty.body_medium).color(c.text_base))
+                .child(text(title.to_string()).font(k.ty.body_medium).color(c.text_base).wrap())
                 .child(
                     text(subtitle.to_string())
                         .font(k.ty.small)
-                        .color(c.text_muted),
+                        .color(c.text_muted)
+                        .wrap(),
                 ),
         )
         .child(body)

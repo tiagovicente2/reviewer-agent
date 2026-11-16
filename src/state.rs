@@ -2161,6 +2161,17 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
                 self.active_tab = WorkspaceTab::Review;
                 self.inspector_tab = InspectorTab::Findings;
             }
+            "modal" => {
+                if let Some(pr) = &mut self.active_pr {
+                    pr.repo = "px-center/px-mobile-motorista".into();
+                    pr.pull_request_number = 2245;
+                }
+                self.active_tab = WorkspaceTab::Review;
+                self.inspector_tab = InspectorTab::Findings;
+                self.modal = ActiveModal::ConfirmSubmitReview {
+                    event: ReviewSubmitEvent::Approve,
+                };
+            }
             "generating" => {
                 self.active_tab = WorkspaceTab::Changes;
                 self.review_generating_key = Some("anomalyco/rune#142".into());

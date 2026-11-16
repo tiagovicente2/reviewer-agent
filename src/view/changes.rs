@@ -56,7 +56,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     };
     let mode_toggle = SegmentedControl::new(&["Unified", "Split"], mode_idx)
         .label("Diff layout mode")
-        .width(Some(148.0))
+        .fit()
         .on_pick(|s: &mut AppState, idx, tx: &mut Tx| {
             let mode = if idx == 1 {
                 DiffMode::Split
@@ -697,17 +697,25 @@ fn render_composer_card(k: &Kit, s: &AppState, a: &Annotation) -> El {
         .child(
             row()
                 .w_full()
+                .flex_wrap()
+                .gap(8.0)
                 .center_y()
                 .justify_between()
                 .child(
                     row()
                         .gap(6.0)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
                         .center_y()
                         .child(icon(&icons::COMMENT, 14.0).color(c.text_accent))
                         .child(
                             text(format!("New GitHub Inline Comment · {range_label}"))
                                 .font(k.ty.ui_medium)
-                                .color(c.text_base),
+                                .color(c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap(),
                         ),
                 )
                 .child(

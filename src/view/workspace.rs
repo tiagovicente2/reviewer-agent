@@ -144,7 +144,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         ];
         let tab_switcher = SegmentedControl::new(&tab_labels, selected_tab)
             .label("Workspace view")
-            .width(Some(320.0))
+            .fit()
             .on_pick(|s: &mut AppState, idx, _| {
                 s.active_tab = match idx {
                     0 => WorkspaceTab::Overview,
@@ -323,7 +323,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let tab_switcher = SegmentedControl::new(&tab_labels, selected_tab)
         .label("Workspace view")
-        .width(Some(320.0))
+        .fit()
         .on_pick(|s: &mut AppState, idx, _| {
             s.active_tab = match idx {
                 0 => WorkspaceTab::Overview,
