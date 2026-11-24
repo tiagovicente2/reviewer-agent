@@ -249,6 +249,10 @@ pub struct CustomInstruction {
     pub content: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -266,6 +270,12 @@ pub struct AppSettings {
     pub custom_instructions: Vec<CustomInstruction>,
     #[serde(default)]
     pub onboarding_complete: bool,
+    #[serde(default = "default_true")]
+    pub enable_local_codebase: bool,
+    #[serde(default = "default_true")]
+    pub auto_clone_repos: bool,
+    #[serde(default)]
+    pub local_repo_roots: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -282,6 +292,9 @@ impl Default for AppSettings {
                 content: "# Reviewer Instructions\n\nAdd your custom instructions here to guide the AI reviewer.\n\nExamples:\n- Focus on security and error handling.\n- Keep suggestions concise and actionable.\n- Highlight missing tests when behavior changes.\n".to_string(),
             }],
             onboarding_complete: false,
+            enable_local_codebase: true,
+            auto_clone_repos: true,
+            local_repo_roots: Vec::new(),
         }
     }
 }
@@ -681,6 +694,24 @@ pub struct ReviewInlineComment {
     pub created_at: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewContextMode {
+    LocalWorktree,
+    CachedCloneWorktree,
+    DiffOnly,
+}
+
+impl ReviewContextMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LocalWorktree => "Local worktree",
+            Self::CachedCloneWorktree => "Cached worktree",
+            Self::DiffOnly => "Diff only",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GeneratedReview {
@@ -702,6 +733,8 @@ pub struct GeneratedReview {
     pub reviewed_head_sha: String,
     #[serde(default)]
     pub diff_was_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_mode: Option<ReviewContextMode>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -742,6 +775,8 @@ pub struct CacheStats {
     pub pull_request_details: usize,
     pub pull_request_diffs: usize,
     pub generated_reviews: usize,
+    pub cached_repos: usize,
+    pub cached_worktrees: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

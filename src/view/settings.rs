@@ -2,7 +2,7 @@ use rune::{col, icon, row, text, El, FileDialogOptions, TextEdit, Tx};
 use rune_kit::shell::Page;
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, TextInput,
+    SegmentedControl, Switch, TextInput,
 };
 use rune_theme_opencode::icons;
 
@@ -305,7 +305,207 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
             ),
     );
 
-    // 3. Review Language & Export Directory
+    // 3. Local Codebase Access (Git Worktrees)
+    let worktree_toggle_row = row()
+        .w_full()
+        .padding(10.0)
+        .radius(k.radius.sm)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text("Enable read-only worktree access")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    text("Mount an isolated detached git worktree at the PR's HEAD commit so the agent can read full files, callers, and tests without touching your local branches.")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Switch::new(s.settings.enable_local_codebase)
+                .label("Enable read-only worktree access")
+                .hide_label()
+                .on_toggle(|s: &mut AppState| {
+                    s.settings.enable_local_codebase = !s.settings.enable_local_codebase;
+                    save_app_settings_async(s.settings.clone());
+                })
+                .build(k)
+                .key("settings-enable-worktree-switch"),
+        );
+
+    let auto_clone_toggle_row = row()
+        .w_full()
+        .padding(10.0)
+        .radius(k.radius.sm)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text("Auto-clone missing repositories")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    text("Lazily maintain a blobless bare cache in `~/.cache/reviewer-agent/repos` when a PR's repository is not cloned locally.")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Switch::new(s.settings.auto_clone_repos)
+                .label("Auto-clone missing repositories")
+                .hide_label()
+                .disabled(!s.settings.enable_local_codebase)
+                .on_toggle(|s: &mut AppState| {
+                    s.settings.auto_clone_repos = !s.settings.auto_clone_repos;
+                    save_app_settings_async(s.settings.clone());
+                })
+                .build(k)
+                .key("settings-auto-clone-switch"),
+        );
+
+    let mut roots_list = col().w_full().gap(6.0);
+    if s.settings.local_repo_roots.is_empty() {
+        roots_list = roots_list.child(
+            text("Auto-scanning `~/Projects`, `~/Code`, `~/dev`, `~/src`, `~/workspace`, and `~/repos`. Add custom folders below to override.")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    } else {
+        for (idx, root) in s.settings.local_repo_roots.iter().enumerate() {
+            roots_list = roots_list.child(
+                row()
+                    .key(format!("local-root-{idx}"))
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(k.radius.sm)
+                    .fill(c.bg_base)
+                    .border(1.0, c.border_weak)
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .center_y()
+                            .child(icon(&icons::FOLDER, 14.0).color(c.icon_muted))
+                            .child(
+                                text(root.clone())
+                                    .font(mono_small(k))
+                                    .color(c.text_base)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        IconButton::new(&icons::TRASH)
+                            .variant(IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .help("Remove folder")
+                            .on_press(move |s: &mut AppState| {
+                                if idx < s.settings.local_repo_roots.len() {
+                                    s.settings.local_repo_roots.remove(idx);
+                                    save_app_settings_async(s.settings.clone());
+                                }
+                            })
+                            .build(k)
+                            .key(format!("remove-local-root-{idx}")),
+                    ),
+            );
+        }
+    }
+
+    let add_root_btn = Button::new("Add Folder...")
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .icon(&icons::PLUS)
+        .on_press_tx(|_s: &mut AppState, tx: &mut Tx| {
+            let options = FileDialogOptions {
+                title: "Select Local Repositories Folder".into(),
+                ..Default::default()
+            };
+            tx.open_folder(options, |s: &mut AppState, result, tx| match result {
+                Ok(Some(path)) => {
+                    let chosen = path.to_string_lossy().trim().to_string();
+                    if !chosen.is_empty()
+                        && !s.settings.local_repo_roots.iter().any(|r| r == &chosen)
+                    {
+                        s.settings.local_repo_roots.push(chosen);
+                        save_app_settings_async(s.settings.clone());
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    s.push_toast(
+                        Tone::Error,
+                        "Failed to open folder picker",
+                        Some(err.to_string()),
+                        tx,
+                    );
+                }
+            });
+        })
+        .build(k)
+        .key("settings-add-repo-root");
+
+    let local_codebase_card = section_card(
+        k,
+        "local-codebase-card",
+        "Local Codebase Access (Worktrees)",
+        "Let the AI reviewer explore full files, callers, and tests inside a temporary detached worktree at the PR's HEAD commit.",
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(worktree_toggle_row)
+            .child(auto_clone_toggle_row)
+            .child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .child(
+                                text("Local Repository Folders")
+                                    .font(k.ty.ui_medium)
+                                    .color(c.text_base),
+                            )
+                            .child(add_root_btn),
+                    )
+                    .child(roots_list),
+            ),
+    );
+
+    // 4. Review Language & Export Directory
     let mut lang_row = row().w_full().gap(6.0).flex_wrap().center_y();
     for lang in ReviewLanguage::ALL {
         let active = s.settings.review_language == lang;
@@ -636,10 +836,12 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                             )
                             .child(
                                 text(format!(
-                                    "{} PR details · {} diffs · {} saved AI reviews",
+                                    "{} PR details · {} diffs · {} saved AI reviews · {} cached repos · {} worktrees",
                                     s.cache_stats.pull_request_details,
                                     s.cache_stats.pull_request_diffs,
-                                    s.cache_stats.generated_reviews
+                                    s.cache_stats.generated_reviews,
+                                    s.cache_stats.cached_repos,
+                                    s.cache_stats.cached_worktrees
                                 ))
                                 .font(k.ty.small)
                                 .color(c.text_muted)
@@ -673,6 +875,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                     .gap(16.0)
                     .child(appearance_card)
                     .child(agent_card)
+                    .child(local_codebase_card)
                     .child(preferences_card)
                     .child(instructions_card)
                     .child(storage_card),

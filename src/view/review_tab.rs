@@ -5,7 +5,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::model::{ReviewFinding, ReviewSeverity, ReviewSubmitEvent};
+use crate::model::{ReviewContextMode, ReviewFinding, ReviewSeverity, ReviewSubmitEvent};
 use crate::policy::{
     get_review_submission_policy, is_publishable_finding, ReviewSubmissionPolicyInput,
 };
@@ -39,9 +39,14 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
             )
             .child(
                 text(format!(
-                    "Active agent: {} · Language: {}",
+                    "Active agent: {} · Language: {} · Codebase: {}",
                     s.settings.code_agent.label(),
-                    s.settings.review_language.label()
+                    s.settings.review_language.label(),
+                    if s.settings.enable_local_codebase {
+                        "Worktree"
+                    } else {
+                        "Diff only"
+                    }
                 ))
                 .font(k.ty.small)
                 .color(c.text_muted),
@@ -233,6 +238,17 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                                 .variant(BadgeVariant::Subtle)
                                 .build(k),
                         )
+                        .children(review.context_mode.map(|mode| {
+                            let variant = match mode {
+                                ReviewContextMode::LocalWorktree => BadgeVariant::Accent,
+                                ReviewContextMode::CachedCloneWorktree => BadgeVariant::Subtle,
+                                ReviewContextMode::DiffOnly => BadgeVariant::Neutral,
+                            };
+                            Badge::new(mode.label())
+                                .variant(variant)
+                                .build(k)
+                                .key("review-context-mode-badge")
+                        }))
                         .child(
                             text(format!(
                                 "SHA {}",

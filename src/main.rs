@@ -3,6 +3,7 @@ pub mod github;
 pub mod model;
 pub mod policy;
 pub mod process;
+pub mod repo;
 pub mod state;
 pub mod storage;
 pub mod view;

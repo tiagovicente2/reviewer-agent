@@ -66,6 +66,16 @@ pub fn config_dir() -> PathBuf {
     home_dir().join(".config").join("reviewer-agent")
 }
 
+pub fn cache_dir() -> PathBuf {
+    if let Some(xdg) = env::var_os("XDG_CACHE_HOME") {
+        let p = PathBuf::from(xdg);
+        if !p.as_os_str().is_empty() {
+            return p.join("reviewer-agent");
+        }
+    }
+    home_dir().join(".cache").join("reviewer-agent")
+}
+
 pub fn legacy_electron_data_dirs() -> Vec<PathBuf> {
     let home = home_dir();
     let mut dirs = Vec::new();
@@ -234,6 +244,27 @@ pub fn load_app_settings_from(path: &Path) -> AppSettings {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let enable_local_codebase = val
+        .get("enableLocalCodebase")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let auto_clone_repos = val
+        .get("autoCloneRepos")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    let raw_roots: Vec<String> = val
+        .get("localRepoRoots")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let local_repo_roots = normalize_repo_roots(&raw_roots);
+
     let custom_instructions = get_reviewer_instructions_for_dir(
         path.parent().unwrap_or_else(|| Path::new(".")),
     );
@@ -246,7 +277,21 @@ pub fn load_app_settings_from(path: &Path) -> AppSettings {
         review_export_directory,
         custom_instructions,
         onboarding_complete,
+        enable_local_codebase,
+        auto_clone_repos,
+        local_repo_roots,
     }
+}
+
+fn normalize_repo_roots(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
 }
 
 pub fn save_app_settings(settings: &AppSettings) -> Result<AppSettings, String> {
@@ -275,6 +320,9 @@ pub fn save_app_settings_to(path: &Path, settings: &AppSettings) -> Result<AppSe
             .map(str::to_string),
         custom_instructions: instructions,
         onboarding_complete: settings.onboarding_complete,
+        enable_local_codebase: settings.enable_local_codebase,
+        auto_clone_repos: settings.auto_clone_repos,
+        local_repo_roots: normalize_repo_roots(&settings.local_repo_roots),
     };
 
     #[derive(Serialize)]
@@ -288,6 +336,10 @@ pub fn save_app_settings_to(path: &Path, settings: &AppSettings) -> Result<AppSe
         #[serde(skip_serializing_if = "Option::is_none")]
         review_export_directory: &'a Option<String>,
         onboarding_complete: bool,
+        enable_local_codebase: bool,
+        auto_clone_repos: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        local_repo_roots: &'a Vec<String>,
     }
 
     let payload = StoredSettings {
@@ -297,6 +349,9 @@ pub fn save_app_settings_to(path: &Path, settings: &AppSettings) -> Result<AppSe
         review_language: normalized.review_language,
         review_export_directory: &normalized.review_export_directory,
         onboarding_complete: normalized.onboarding_complete,
+        enable_local_codebase: normalized.enable_local_codebase,
+        auto_clone_repos: normalized.auto_clone_repos,
+        local_repo_roots: &normalized.local_repo_roots,
     };
 
     let json = serde_json::to_string_pretty(&payload)
@@ -948,10 +1003,13 @@ pub fn load_cache_stats() -> CacheStats {
     let pr_cache = PullRequestCache::default();
     let review_store = ReviewStore::default();
     let (details, diffs) = pr_cache.counts();
+    let (cached_repos, cached_worktrees) = crate::repo::repo_cache_counts();
     CacheStats {
         pull_request_details: details,
         pull_request_diffs: diffs,
         generated_reviews: review_store.count(),
+        cached_repos,
+        cached_worktrees,
     }
 }
 
@@ -960,6 +1018,7 @@ pub fn clear_all_caches() -> Result<CacheStats, String> {
     let review_store = ReviewStore::default();
     pr_cache.clear()?;
     review_store.clear()?;
+    crate::repo::clear_repo_caches()?;
     Ok(CacheStats::default())
 }
 
@@ -1193,6 +1252,7 @@ mod tests {
             generated_at: "2026-03-01T12:00:00Z".into(),
             reviewed_head_sha: "abcdef1234567890".into(),
             diff_was_truncated: false,
+            context_mode: None,
         };
 
         let file_name = get_review_export_file_name(&details);
@@ -1203,5 +1263,50 @@ mod tests {
         assert!(md.contains("### 1. [HIGH] Off-by-one line index"));
         assert!(md.contains("`src/diff.rs:18-20`"));
         assert!(md.contains("```suggestion\nlet line = idx + 1;\n```"));
+    }
+
+    #[test]
+    fn app_settings_round_trips_local_codebase_and_preserves_legacy_defaults() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "reviewer-agent-settings-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Legacy settings JSON without new keys keeps opt-in defaults
+        fs::write(&path, r#"{"colorMode":"dark","codeAgent":"claude"}"#).unwrap();
+        let legacy = load_app_settings_from(&path);
+        assert!(legacy.enable_local_codebase);
+        assert!(legacy.auto_clone_repos);
+        assert!(legacy.local_repo_roots.is_empty());
+
+        // Round-trip modified values with deduplication and trimming
+        let updated = AppSettings {
+            enable_local_codebase: false,
+            auto_clone_repos: false,
+            local_repo_roots: vec![
+                " ~/Projects ".into(),
+                "".into(),
+                "~/Projects".into(),
+                "/work/repos".into(),
+            ],
+            ..legacy
+        };
+        let saved = save_app_settings_to(&path, &updated).unwrap();
+        assert!(!saved.enable_local_codebase);
+        assert!(!saved.auto_clone_repos);
+        assert_eq!(saved.local_repo_roots, vec!["~/Projects", "/work/repos"]);
+
+        let reloaded = load_app_settings_from(&path);
+        assert!(!reloaded.enable_local_codebase);
+        assert!(!reloaded.auto_clone_repos);
+        assert_eq!(reloaded.local_repo_roots, vec!["~/Projects", "/work/repos"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

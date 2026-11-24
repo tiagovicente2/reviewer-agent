@@ -1,7 +1,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
@@ -156,7 +156,17 @@ pub fn run_command(
     extra_env: &[(&str, &str)],
     timeout: Duration,
 ) -> Result<CommandResult, String> {
-    run_command_streaming_inner(program, args, stdin_input, extra_env, timeout, None, false, |_| {})
+    run_command_streaming_inner(
+        program,
+        args,
+        None,
+        stdin_input,
+        extra_env,
+        timeout,
+        None,
+        false,
+        |_| {},
+    )
 }
 
 pub fn run_command_cancellable(
@@ -170,6 +180,29 @@ pub fn run_command_cancellable(
     run_command_streaming_inner(
         program,
         args,
+        None,
+        stdin_input,
+        extra_env,
+        timeout,
+        cancel,
+        false,
+        |_| {},
+    )
+}
+
+pub fn run_command_in_dir(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_input: Option<&str>,
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<CommandResult, String> {
+    run_command_streaming_inner(
+        program,
+        args,
+        cwd,
         stdin_input,
         extra_env,
         timeout,
@@ -193,6 +226,7 @@ where
     run_command_streaming_inner(
         program,
         args,
+        None,
         stdin_input,
         extra_env,
         timeout,
@@ -219,6 +253,35 @@ where
     run_command_streaming_inner(
         program,
         args,
+        None,
+        stdin_input,
+        extra_env,
+        timeout,
+        cancel,
+        stream_stderr,
+        on_line,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_command_streaming_in_dir<F>(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_input: Option<&str>,
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    stream_stderr: bool,
+    on_line: F,
+) -> Result<CommandResult, String>
+where
+    F: FnMut(&str),
+{
+    run_command_streaming_inner(
+        program,
+        args,
+        cwd,
         stdin_input,
         extra_env,
         timeout,
@@ -271,6 +334,7 @@ fn wait_for_child_exit(
 fn run_command_streaming_inner<F>(
     program: &str,
     args: &[&str],
+    cwd: Option<&Path>,
     stdin_input: Option<&str>,
     extra_env: &[(&str, &str)],
     timeout: Duration,
@@ -291,6 +355,10 @@ where
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
 
     for &(k, v) in extra_env {
         cmd.env(k, v);

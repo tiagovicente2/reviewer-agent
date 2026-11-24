@@ -26,7 +26,7 @@ use crate::model::{
     ErrorLogEntry, GeneratedReview, GitHubAuthState, GitHubPullRequestDetails,
     GitHubPullRequestReview, GitHubPullRequestReviewRequest, GitHubPullRequestReviewThread,
     GitHubPullRequestSummary, GitHubThreadComment, InboxFilter, ModelListResult, ModelOption,
-    ReviewFinding, ReviewFindingPublication, ReviewRequestType, ReviewSeverity,
+    ReviewContextMode, ReviewFinding, ReviewFindingPublication, ReviewRequestType, ReviewSeverity,
     ReviewSubmitEvent, SearchMode, Tone, TranscriptEntry, TranscriptKind, VerdictRecommendation,
 };
 use crate::policy::reconcile_published_findings;
@@ -2372,6 +2372,8 @@ impl AppState {
             pull_request_details: 18,
             pull_request_diffs: 14,
             generated_reviews: 9,
+            cached_repos: 3,
+            cached_worktrees: 1,
         };
 
         self.inbox_prs = vec![
@@ -2628,6 +2630,7 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
             generated_at: "2026-03-01T14:25:00Z".into(),
             reviewed_head_sha: "9f81d0e44c21a8b".into(),
             diff_was_truncated: false,
+            context_mode: Some(ReviewContextMode::LocalWorktree),
         };
 
         self.review_transcript = vec![
@@ -2920,6 +2923,7 @@ mod tests {
             generated_at: "2026-01-01T00:00:00Z".into(),
             reviewed_head_sha: "abc".into(),
             diff_was_truncated: false,
+            context_mode: None,
         }));
         state.review_finding_edit = Some(("f1".into(), TextEdit::new("Edited comment")));
         assert!(state

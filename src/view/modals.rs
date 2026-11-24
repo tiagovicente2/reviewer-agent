@@ -109,10 +109,12 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             )
             .child(
                 text(format!(
-                    "This will delete {} cached PR details, {} diffs, and {} saved AI reviews from disk.",
+                    "This will delete {} cached PR details, {} diffs, {} saved AI reviews, and {} cached repositories / {} worktrees from disk.",
                     s.cache_stats.pull_request_details,
                     s.cache_stats.pull_request_diffs,
-                    s.cache_stats.generated_reviews
+                    s.cache_stats.generated_reviews,
+                    s.cache_stats.cached_repos,
+                    s.cache_stats.cached_worktrees
                 ))
                 .font(k.ty.ui)
                 .color(c.text_muted)
