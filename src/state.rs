@@ -37,11 +37,12 @@ use crate::model::{
     RemoteTokenLoginResponse,
 };
 use crate::policy::reconcile_published_findings;
-use crate::remote::{normalize_base_url, RemoteClient, RemoteError, RemoteStreamStatus};
+use crate::remote::{
+    normalize_base_url, RemoteClient, RemoteError, RemoteStreamStatus, DEFAULT_REMOTE_SERVER_URL,
+};
 use crate::storage::{
     clear_all_caches, export_review_to_file, load_app_settings, load_cache_stats,
-    normalize_remote_server_url, now_iso_timestamp, save_app_settings, save_app_settings_async,
-    PullRequestCache, ReviewStore,
+    now_iso_timestamp, save_app_settings, save_app_settings_async, PullRequestCache, ReviewStore,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,6 +133,15 @@ pub enum ActiveModal {
         index: Option<usize>,
     },
     ErrorLog,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Agent,
+    Workspace,
+    Instructions,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -312,6 +322,9 @@ pub struct AppState {
     pub selected_instruction_id: Option<String>,
     pub instruction_select_open: bool,
     pub onboarding_step: usize,
+    pub settings_tab: SettingsTab,
+    pub settings_model_filter_edit: TextEdit,
+    pub settings_model_provider_filter: Option<String>,
     pub login_output: Vec<String>,
 
     // Auth & Agent state
@@ -460,6 +473,9 @@ impl Default for AppState {
             selected_instruction_id,
             instruction_select_open: false,
             onboarding_step: 0,
+            settings_tab: SettingsTab::General,
+            settings_model_filter_edit: TextEdit::new(""),
+            settings_model_provider_filter: None,
             login_output: Vec::new(),
 
             auth: GitHubAuthState {
@@ -2042,8 +2058,7 @@ impl AppState {
             .as_deref()
             .unwrap_or("")
             .trim();
-        let remote_edited = normalize_remote_server_url(Some(&self.remote_server_url_edit.text));
-        edited != saved || remote_edited != self.settings.remote_server_url
+        edited != saved
     }
 
     pub fn discard_settings_edits(&mut self) {
@@ -2053,8 +2068,6 @@ impl AppState {
             .clone()
             .unwrap_or_default();
         self.settings_export_dir_edit = TextEdit::new(saved);
-        self.remote_server_url_edit =
-            TextEdit::new(self.settings.remote_server_url.clone().unwrap_or_default());
     }
 
     pub fn rebuild_file_tree(&mut self) {
@@ -2316,27 +2329,6 @@ impl AppState {
     }
 
     pub fn persist_settings(&mut self, tx: &mut Tx) {
-        let remote_url = match self.remote_server_url_edit.text.trim() {
-            "" => None,
-            raw => match normalize_base_url(raw) {
-                Ok(url) => Some(url),
-                Err(err) => {
-                    self.push_toast(Tone::Error, "Invalid remote server URL", Some(err), tx);
-                    return;
-                }
-            },
-        };
-        if remote_url != self.settings.remote_server_url {
-            // A session token is only valid for the server that issued it.
-            self.cancel_remote_auth();
-            self.remote_health = None;
-            self.stop_remote_sse();
-            self.clear_remote_session_state();
-            self.settings.remote_session_token = None;
-            self.settings.remote_github_login = None;
-            self.settings.remote_server_url = remote_url;
-        }
-
         let exp = self.settings_export_dir_edit.text.trim().to_string();
         self.settings.review_export_directory = if exp.is_empty() { None } else { Some(exp) };
 
@@ -2366,6 +2358,8 @@ impl AppState {
 
     pub fn select_code_agent(&mut self, agent: CodeAgent) {
         self.settings.code_agent = agent;
+        self.settings_model_filter_edit = TextEdit::new("");
+        self.settings_model_provider_filter = None;
 
         // Immediately apply cached CLI list or fast static preview without blocking the UI thread
         let initial = list_available_models_preview(agent);
@@ -2916,6 +2910,88 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
             }
             "settings" => {
                 self.screen = Screen::Settings;
+                self.settings_tab = SettingsTab::General;
+            }
+            "settings-models" => {
+                self.screen = Screen::Settings;
+                self.settings_tab = SettingsTab::Agent;
+                self.settings_model_filter_edit = TextEdit::new("");
+                self.settings_model_provider_filter = None;
+                if self.models.len() < 8 {
+                    let demo_models = vec![
+                        ModelOption {
+                            id: "google/gemini-3.8-flash".into(),
+                            label: "Gemini 3.8 Flash".into(),
+                            provider: Some("google".into()),
+                        },
+                        ModelOption {
+                            id: "google/gemini-2.5-pro".into(),
+                            label: "Gemini 2.5 Pro".into(),
+                            provider: Some("google".into()),
+                        },
+                        ModelOption {
+                            id: "google/gemini-2.5-flash".into(),
+                            label: "Gemini 2.5 Flash".into(),
+                            provider: Some("google".into()),
+                        },
+                        ModelOption {
+                            id: "anthropic/claude-opus-4-6".into(),
+                            label: "Claude Opus 4.6".into(),
+                            provider: Some("anthropic".into()),
+                        },
+                        ModelOption {
+                            id: "anthropic/claude-sonnet-4-5".into(),
+                            label: "Claude Sonnet 4.5".into(),
+                            provider: Some("anthropic".into()),
+                        },
+                        ModelOption {
+                            id: "anthropic/claude-haiku-4-5".into(),
+                            label: "Claude Haiku 4.5".into(),
+                            provider: Some("anthropic".into()),
+                        },
+                        ModelOption {
+                            id: "openai/gpt-5.2".into(),
+                            label: "GPT-5.2".into(),
+                            provider: Some("openai".into()),
+                        },
+                        ModelOption {
+                            id: "openai/gpt-5.2-codex".into(),
+                            label: "GPT-5.2 Codex".into(),
+                            provider: Some("openai".into()),
+                        },
+                        ModelOption {
+                            id: "openai/gpt-4.1-mini".into(),
+                            label: "GPT-4.1 Mini".into(),
+                            provider: Some("openai".into()),
+                        },
+                        ModelOption {
+                            id: "kiro/claude-opus-5-5".into(),
+                            label: "Claude Opus 5.5".into(),
+                            provider: Some("kiro".into()),
+                        },
+                        ModelOption {
+                            id: "kiro/claude-sonnet-5-5".into(),
+                            label: "Claude Sonnet 5.5".into(),
+                            provider: Some("kiro".into()),
+                        },
+                        ModelOption {
+                            id: "kiro/deepseek-3-2".into(),
+                            label: "DeepSeek 3.2".into(),
+                            provider: Some("kiro".into()),
+                        },
+                        ModelOption {
+                            id: "kiro/qwen3-coder-next".into(),
+                            label: "Qwen3 Coder Next".into(),
+                            provider: Some("kiro".into()),
+                        },
+                        ModelOption {
+                            id: "kiro/minimax-m2-5".into(),
+                            label: "MiniMax M2.5".into(),
+                            provider: Some("kiro".into()),
+                        },
+                    ];
+                    self.models = demo_models;
+                }
             }
             "onboarding" => {
                 self.screen = Screen::Onboarding;
@@ -2948,10 +3024,8 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
                 self.remote_health = None;
                 self.remote_me = None;
                 self.remote_inbox_by_key.clear();
-            }
-            "onboarding-summary" => {
-                self.screen = Screen::Onboarding;
-                self.onboarding_step = 3;
+                self.auth.authenticated = true;
+                self.auth.username = Some("tiago".into());
             }
             "toasts" => {
                 self.seed_demo_toast_stack(false);
@@ -3159,14 +3233,29 @@ impl AppState {
         self.remote_inbox_by_key.get(&normalized_pr_key(pr_key))
     }
 
-    /// True when the remote server is enabled and signed in.
+    /// Built-in default server URL (overridable by `REVIEWER_AGENT_SERVER_URL` or saved setting).
+    pub fn effective_remote_server_url(&self) -> String {
+        if let Ok(env_url) = std::env::var("REVIEWER_AGENT_SERVER_URL") {
+            let trimmed = env_url.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        if let Some(saved) = self
+            .settings
+            .remote_server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return saved.to_string();
+        }
+        DEFAULT_REMOTE_SERVER_URL.to_string()
+    }
+
+    /// True when cloud pre-reviews are enabled and signed in.
     pub fn is_remote_configured(&self) -> bool {
         self.settings.remote_enabled
-            && self
-                .settings
-                .remote_server_url
-                .as_deref()
-                .is_some_and(|u| !u.trim().is_empty())
             && self
                 .settings
                 .remote_session_token
@@ -3180,21 +3269,15 @@ impl AppState {
             return None;
         }
         RemoteClient::new(
-            self.settings.remote_server_url.as_deref()?,
+            &self.effective_remote_server_url(),
             self.settings.remote_session_token.as_deref(),
         )
         .ok()
     }
 
-    /// Server URL typed in settings (falls back to the saved one), validated.
+    /// Normalized server URL used for health checks and auth.
     fn remote_url_candidate(&self) -> Result<String, String> {
-        let typed = self.remote_server_url_edit.text.trim();
-        let raw = if typed.is_empty() {
-            self.settings.remote_server_url.as_deref().unwrap_or("")
-        } else {
-            typed
-        };
-        normalize_base_url(raw)
+        normalize_base_url(&self.effective_remote_server_url())
     }
 
     fn apply_inbox_list(&mut self, list: Vec<GitHubPullRequestSummary>) {
@@ -3504,6 +3587,95 @@ impl AppState {
         });
     }
 
+    /// 1-click automatic connection: uses browser OAuth when configured on the server, otherwise
+    /// falls back seamlessly to the local GitHub CLI (`gh`) token.
+    pub fn trigger_remote_auto_connect(&mut self, tx: &mut Tx) {
+        let Some((attempt, base_url, client)) = self.begin_remote_auth("Signing in with GitHub…", tx)
+        else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.remote_oauth_cancel = Some(cancel.clone());
+
+        self.spawn_bg(move |tx, waker| {
+            let finish = |result: Result<RemoteTokenLoginResponse, String>| {
+                let _ = tx.send(BackgroundMsg::RemoteAuthCompleted {
+                    attempt,
+                    base_url: base_url.clone(),
+                    result,
+                });
+                wake(&waker);
+            };
+            let init = match client.init_oauth_login() {
+                Ok(init) => init,
+                Err(err) => return finish(Err(err.to_string())),
+            };
+            if let (Some(login_id), Some(authorize_url), true) =
+                (init.login_id, init.authorize_url, init.oauth_configured)
+            {
+                let _ = tx.send(BackgroundMsg::RemoteOAuthStarted {
+                    attempt,
+                    authorize_url,
+                });
+                wake(&waker);
+
+                let started = std::time::Instant::now();
+                let mut transient_failures = 0u32;
+                loop {
+                    let wait_until = std::time::Instant::now() + OAUTH_POLL_INTERVAL;
+                    while std::time::Instant::now() < wait_until {
+                        if cancel.load(Ordering::Relaxed) {
+                            return finish(Err("Sign-in cancelled.".to_string()));
+                        }
+                        thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    if started.elapsed() > OAUTH_TIMEOUT {
+                        return finish(Err("Timed out waiting for GitHub sign-in.".to_string()));
+                    }
+                    match client.poll_oauth_login(&login_id) {
+                        Ok(poll) => {
+                            transient_failures = 0;
+                            match poll.status {
+                                RemoteOAuthPollStatus::Pending => {}
+                                RemoteOAuthPollStatus::Complete => {
+                                    return finish(match (poll.session_token, poll.github_login) {
+                                        (Some(session_token), Some(github_login))
+                                            if !session_token.trim().is_empty() =>
+                                        {
+                                            Ok(RemoteTokenLoginResponse {
+                                                session_token,
+                                                github_login,
+                                            })
+                                        }
+                                        _ => Err("Server completed sign-in without a session.".to_string()),
+                                    });
+                                }
+                                RemoteOAuthPollStatus::Error => {
+                                    return finish(Err(poll
+                                        .error
+                                        .unwrap_or_else(|| "GitHub sign-in failed.".to_string())));
+                                }
+                            }
+                        }
+                        Err(RemoteError::Transport(_)) if transient_failures < 5 => {
+                            transient_failures += 1;
+                        }
+                        Err(err) => return finish(Err(err.to_string())),
+                    }
+                }
+            } else {
+                let result = get_local_gh_token()
+                    .and_then(|token| client.connect_with_gh_token(&token).map_err(String::from))
+                    .map_err(|err| {
+                        format!(
+                            "Sign in with GitHub CLI first (or enable browser OAuth on the server): {err}"
+                        )
+                    });
+                finish(result);
+            }
+        });
+    }
+
     /// Cancels a pending browser sign-in.
     pub fn cancel_remote_auth(&mut self) {
         if let Some(flag) = self.remote_oauth_cancel.take() {
@@ -3574,6 +3746,19 @@ impl AppState {
         if !enabled {
             self.stop_remote_sse();
             self.clear_remote_session_state();
+        }
+    }
+
+    /// Marks onboarding complete and transitions into the main workspace.
+    pub fn finish_onboarding(&mut self) {
+        self.settings.onboarding_complete = true;
+        self.screen = Screen::Workspace;
+        self.save_settings_quietly("Finish onboarding");
+        if self.is_remote_configured() {
+            if self.remote_sse_stop.is_none() {
+                self.start_remote_sse();
+            }
+            self.refresh_inbox();
         }
     }
 
@@ -4603,34 +4788,24 @@ mod tests {
     }
 
     #[test]
-    fn settings_dirty_tracks_remote_server_url() {
+    fn effective_remote_server_url_defaults_and_respects_saved_override() {
         let mut state = AppState {
             is_headless_scene: true,
             ..Default::default()
         };
-        state.settings.remote_server_url = Some("https://reviewer.example.com".into());
-        state.discard_settings_edits();
-        assert!(!state.is_settings_dirty());
-
-        state.remote_server_url_edit = TextEdit::new("https://reviewer.example.com/ ");
-        assert!(!state.is_settings_dirty());
-
-        state.remote_server_url_edit = TextEdit::new("https://other.example.com");
-        assert!(state.is_settings_dirty());
-
-        state.discard_settings_edits();
-        assert_eq!(state.remote_server_url_edit.text, "https://reviewer.example.com");
-        assert!(!state.is_settings_dirty());
+        assert_eq!(state.effective_remote_server_url(), DEFAULT_REMOTE_SERVER_URL);
+        state.settings.remote_server_url = Some("https://custom.example.com".into());
+        assert_eq!(state.effective_remote_server_url(), "https://custom.example.com");
     }
 
     #[test]
-    fn remote_configuration_requires_enabled_url_and_token() {
+    fn remote_configuration_requires_enabled_and_token() {
         let mut state = AppState {
             is_headless_scene: true,
             ..Default::default()
         };
         state.settings.remote_enabled = true;
-        state.settings.remote_server_url = Some("https://reviewer.example.com".into());
+        state.settings.remote_server_url = None;
         state.settings.remote_session_token = None;
         assert!(!state.is_remote_configured());
         state.settings.remote_session_token = Some("tok".into());
@@ -4639,6 +4814,19 @@ mod tests {
         assert!(state.remote_client().is_none());
         state.settings.remote_enabled = false;
         assert!(!state.is_remote_configured());
+    }
+
+    #[test]
+    fn switching_agent_clears_model_filters() {
+        let mut state = AppState {
+            is_headless_scene: true,
+            settings_model_filter_edit: TextEdit::new("claude"),
+            settings_model_provider_filter: Some("anthropic".into()),
+            ..Default::default()
+        };
+        state.select_code_agent(CodeAgent::Codex);
+        assert!(state.settings_model_filter_edit.text.is_empty());
+        assert!(state.settings_model_provider_filter.is_none());
     }
 
     #[test]

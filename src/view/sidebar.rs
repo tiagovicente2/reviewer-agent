@@ -303,8 +303,10 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .gap(8.0)
         .pb(6.0)
         .child(header_bar)
-        .child(search_input)
-        .child(mode_pills);
+        .child(search_input);
+    if has_query || s.search_mode != SearchMode::Smart || has_active_filter {
+        header_block = header_block.child(mode_pills);
+    }
     if !facet_chips.is_empty() {
         header_block = header_block.child(
             row()
@@ -318,22 +320,42 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     }
     header_block = header_block.child(filter_seg);
 
-    // 4. Footer status bar (Auth status + Agent + Settings + Error log)
-    let auth_label = if s.auth_loading {
-        "Checking GitHub...".to_string()
+    // 4. Footer status bar (Mode/Account + Settings + Error log)
+    let account_label = if s.settings.remote_enabled {
+        match s.settings.remote_github_login.as_deref() {
+            Some(login) => format!("Cloud · @{login}"),
+            None => "Cloud · Sign in".to_string(),
+        }
+    } else if s.auth_loading {
+        "Local · Checking...".to_string()
     } else if s.auth.authenticated {
         format!(
-            "@{}",
-            s.auth.username.as_deref().unwrap_or("authenticated")
+            "Local · @{}",
+            s.auth.username.as_deref().unwrap_or("github")
         )
     } else {
-        "GitHub Sign In".to_string()
+        "Local · Sign in".to_string()
     };
 
-    let remote_footer_row = row()
+    let status_icon_color = if s.settings.remote_enabled {
+        match &s.remote_connection {
+            RemoteConnectionState::Connected => c.success.fg,
+            RemoteConnectionState::Connecting => c.info.fg,
+            RemoteConnectionState::Error(_) => c.danger.fg,
+            RemoteConnectionState::Disconnected => c.icon_muted,
+        }
+    } else if s.auth.authenticated {
+        c.success.fg
+    } else if s.auth_loading {
+        c.text_muted
+    } else {
+        c.warning.fg
+    };
+
+    let mode_footer_row = row()
         .key("sidebar-remote-status")
         .role("button")
-        .label("Remote pre-reviewer status")
+        .label("Account and mode status")
         .w_full()
         .px(6.0)
         .py(4.0)
@@ -349,73 +371,39 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .min_w(0.0)
                 .shrink()
                 .center_y()
-                .child(icon(&icons::SERVER, 12.0).color(match &s.remote_connection {
-                    RemoteConnectionState::Connected => c.success.fg,
-                    RemoteConnectionState::Connecting => c.info.fg,
-                    RemoteConnectionState::Error(_) => c.danger.fg,
-                    RemoteConnectionState::Disconnected => c.icon_muted,
-                }))
                 .child(
-                    text(if s.is_remote_configured() {
-                        "Remote server"
-                    } else {
-                        "Pre-reviewer"
-                    })
-                    .font(k.ty.small_medium)
-                    .color(c.text_muted)
-                    .truncate(),
+                    icon(
+                        if s.settings.remote_enabled {
+                            &icons::SERVER
+                        } else {
+                            &icons::MONITOR
+                        },
+                        12.0,
+                    )
+                    .color(status_icon_color),
+                )
+                .child(
+                    text(account_label)
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted)
+                        .truncate(),
                 ),
         )
-        .child(remote_connection_pill(s, k));
+        .child(if s.settings.remote_enabled {
+            remote_connection_pill(s, k)
+        } else {
+            Badge::new(s.settings.code_agent.label())
+                .variant(BadgeVariant::Neutral)
+                .build(k)
+        });
 
     let footer_bar = col()
         .key("sidebar-footer")
         .w_full()
-        .gap(6.0)
+        .gap(4.0)
         .pt(8.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak)
-        .child(remote_footer_row)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            icon(
-                                if s.auth_loading {
-                                    &icons::REFRESH
-                                } else if s.auth.authenticated {
-                                    &icons::CIRCLE_CHECK
-                                } else {
-                                    &icons::WARNING
-                                },
-                                13.0,
-                            )
-                            .color(if s.auth_loading {
-                                c.text_muted
-                            } else if s.auth.authenticated {
-                                c.success.fg
-                            } else {
-                                c.warning.fg
-                            }),
-                        )
-                        .child(
-                            text(auth_label)
-                                .font(k.ty.small_medium)
-                                .color(c.text_muted)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    Badge::new(s.settings.code_agent.label())
-                        .variant(BadgeVariant::Neutral)
-                        .build(k),
-                ),
-        )
+        .child(mode_footer_row)
         .child(
             row()
                 .w_full()

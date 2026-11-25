@@ -27,10 +27,10 @@ const SCENES: &[SceneDef] = &[
     ("generating", |s| s.load_demo_scene("generating")),
     ("loading", |s| s.load_demo_scene("loading")),
     ("settings", |s| s.load_demo_scene("settings")),
+    ("settings-models", |s| s.load_demo_scene("settings-models")),
     ("onboarding", |s| s.load_demo_scene("onboarding")),
     ("onboarding-connect", |s| s.load_demo_scene("onboarding-connect")),
     ("onboarding-local", |s| s.load_demo_scene("onboarding-local")),
-    ("onboarding-summary", |s| s.load_demo_scene("onboarding-summary")),
     ("toasts", |s| s.load_demo_scene("toasts")),
     ("toasts-expanded", |s| s.load_demo_scene("toasts-expanded")),
 ];
@@ -197,10 +197,8 @@ mod tests {
             rt.frame(0.0);
             rt.frame(1.0 / 60.0);
             let probe = match scene_name {
-                "settings" => "settings-save-btn",
-                "onboarding" | "onboarding-connect" | "onboarding-local" | "onboarding-summary" => {
-                    "onboarding-card"
-                }
+                "settings" | "settings-models" => "settings-save-btn",
+                "onboarding" | "onboarding-connect" | "onboarding-local" => "onboarding-card",
                 "review" => "review-submit-card",
                 "modal" => "modal-confirm-submit",
                 "generating" => "activity-drawer",
@@ -217,10 +215,23 @@ mod tests {
                     assert!(rt.find("onboarding-mode-remote").is_some());
                     assert!(rt.find("onboarding-mode-local").is_some());
                 }
-                "onboarding-connect" => assert!(rt.find("onboarding-remote-card").is_some()),
+                "onboarding-connect" => {
+                    assert!(rt.find("onboarding-remote-card").is_some());
+                    assert!(rt.find("onboarding-cloud-signin").is_some());
+                    assert!(rt.find("onboarding-remote-url-input").is_none());
+                }
                 "onboarding-local" => assert!(rt.find("onboarding-local-gh-card").is_some()),
-                "onboarding-summary" => assert!(rt.find("onboarding-summary-card").is_some()),
-                "settings" => assert!(rt.find("remote-server-card").is_some()),
+                "settings" => {
+                    assert!(rt.find("settings-nav-rail").is_some());
+                    assert!(rt.find("remote-server-card").is_some());
+                    assert!(rt.find("settings-remote-url-input").is_none());
+                }
+                "settings-models" => {
+                    assert!(rt.find("settings-nav-rail").is_some());
+                    assert!(rt.find("agent-settings-card").is_some());
+                    assert!(rt.find("settings-model-filter-input").is_some());
+                    assert!(rt.find("settings-model-list").is_some());
+                }
                 "review" => assert!(rt.find("review-followup-card").is_some()),
                 _ => {}
             }

@@ -18,12 +18,18 @@ pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
     };
 
     let is_generating = s.review_generating_key.is_some();
-    let review_btn_label = if is_generating {
+    let use_remote_cta = s.is_remote_configured();
+    let review_busy = if use_remote_cta {
+        s.active_pr_remote_status.is_in_progress()
+    } else {
+        is_generating
+    };
+    let review_btn_label = if review_busy {
         "Reviewing..."
     } else if s.active_review.is_some() {
-        "Re-run AI Review"
+        "Re-run Review"
     } else {
-        "Run AI Review"
+        "Run Review"
     };
 
     let mut actions = row().gap(6.0).center_y();
@@ -88,9 +94,13 @@ pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Regular)
                 .icon(&icons::BRAIN)
-                .disabled(s.active_pr.is_none() || is_generating)
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
-                    s.start_generate_review(tx);
+                .disabled(s.active_pr.is_none() || review_busy)
+                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    if s.is_remote_configured() {
+                        s.trigger_remote_rereview(tx);
+                    } else {
+                        s.start_generate_review(tx);
+                    }
                 })
                 .build(k)
                 .key("toolbar-run-review"),
@@ -390,7 +400,9 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 ),
         );
 
-    if let Some(review) = &s.active_review {
+    if s.active_tab != crate::state::WorkspaceTab::Review
+        && let Some(review) = &s.active_review
+    {
         meta_row = meta_row
             .child(verdict_pill(k, review.verdict_recommendation))
             .child(severity_pill(k, review.severity));
@@ -481,11 +493,11 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     }
                     right_controls.child(
                         Button::new(if s.activity_drawer_open {
-                            "Hide Agent Activity"
+                            "Hide Transcript"
                         } else if s.review_generating_key.is_some() {
-                            "Streaming Activity..."
+                            "Streaming..."
                         } else {
-                            "Agent Transcript"
+                            "Transcript"
                         })
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)

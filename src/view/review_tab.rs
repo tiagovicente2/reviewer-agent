@@ -255,27 +255,16 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         top_pills = top_pills.child(remote_pill.key("review-remote-status-badge"));
     }
 
-    let mut meta_parts: Vec<String> = Vec::new();
-    if !review.model_label.trim().is_empty() {
-        meta_parts.push(review.model_label.clone());
-    }
-    if let Some(mode) = review.context_mode {
-        meta_parts.push(mode.label().to_string());
-    }
-    if s.active_pr_has_remote_session {
-        meta_parts.push("Remote session".to_string());
-    }
-
     let mut summary_meta_row = row().w_full().gap(8.0).center_y().flex_wrap();
-    if !meta_parts.is_empty() {
+    if !review.model_label.trim().is_empty() {
         summary_meta_row = summary_meta_row.child(
-            text(meta_parts.join(" · "))
+            text(review.model_label.clone())
                 .font(k.ty.small)
                 .color(c.text_muted),
         );
     }
     if !review.reviewed_head_sha.is_empty() {
-        if !meta_parts.is_empty() {
+        if !review.model_label.trim().is_empty() {
             summary_meta_row = summary_meta_row.child(
                 text("·").font(k.ty.small).color(c.text_faint),
             );
@@ -291,39 +280,27 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         );
     }
 
-    let mut summary_actions = row().gap(6.0).center_y().flex_wrap().child(
-        Button::new("Export .md")
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .icon(&icons::DOWNLOAD)
-            .on_press(|s: &mut AppState| s.trigger_export_review())
-            .build(k)
-            .key("review-export-btn"),
-    );
+    let mut summary_header = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .flex_wrap()
+        .gap(8.0)
+        .child(top_pills);
     if s.is_remote_configured() {
-        summary_actions = summary_actions.child(
-            Button::new("Re-review on Server")
+        summary_header = summary_header.child(
+            Button::new("Run Locally")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .icon(&icons::SERVER)
-                .disabled(s.active_pr_remote_status.is_in_progress())
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.trigger_remote_rereview(tx))
+                .icon(&icons::REFRESH)
+                .disabled(s.review_generating_key.is_some())
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    s.start_generate_review(tx);
+                })
                 .build(k)
-                .key("review-remote-rereview-btn"),
+                .key("review-regenerate-btn"),
         );
     }
-    summary_actions = summary_actions.child(
-        Button::new("Run Locally")
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .icon(&icons::REFRESH)
-            .disabled(s.review_generating_key.is_some())
-            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
-                s.start_generate_review(tx);
-            })
-            .build(k)
-            .key("review-regenerate-btn"),
-    );
 
     let summary_card = col()
         .key("review-verdict-card")
@@ -333,16 +310,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         .radius(k.radius.md)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .flex_wrap()
-                .gap(8.0)
-                .child(top_pills)
-                .child(summary_actions),
-        )
+        .child(summary_header)
         .child(summary_meta_row)
         .child(
             text(review.summary.clone())
@@ -610,37 +578,17 @@ fn render_followup_card(s: &AppState, k: &Kit) -> El {
         FollowUpTarget::RemoteSession => Some(0),
         FollowUpTarget::LocalFork => Some(1),
     };
-    let target_seg = SegmentedControl::new(
-        &["Remote Pi Session", "Local Fork (Local Files)"],
-        target_idx,
-    )
-    .label("Follow-up target")
-    .fit()
-    .on_pick(|s: &mut AppState, idx, _| {
-        s.follow_up_target = match idx {
-            1 => FollowUpTarget::LocalFork,
-            _ => FollowUpTarget::RemoteSession,
-        };
-    })
-    .build(k)
-    .key("followup-target-segmented");
-
-    let mode_hint = match s.follow_up_target {
-        FollowUpTarget::RemoteSession => {
-            if s.is_remote_configured() {
-                "Sends into the durable Pi RPC session on your Coolify server and streams live over SSE."
-            } else {
-                "Remote server not connected. Connect in Settings or switch to Local Fork (Local Files)."
-            }
-        }
-        FollowUpTarget::LocalFork => {
-            if s.active_pr_has_remote_session {
-                "Downloads the remote .jsonl session and runs pi --fork locally inside a detached read-only worktree."
-            } else {
-                "Runs Pi locally inside a detached read-only worktree with full access to your local repository files."
-            }
-        }
-    };
+    let target_seg = SegmentedControl::new(&["Cloud", "Local"], target_idx)
+        .label("Follow-up target")
+        .fit()
+        .on_pick(|s: &mut AppState, idx, _| {
+            s.follow_up_target = match idx {
+                1 => FollowUpTarget::LocalFork,
+                _ => FollowUpTarget::RemoteSession,
+            };
+        })
+        .build(k)
+        .key("followup-target-segmented");
 
     let mut card = col()
         .key("review-followup-card")
@@ -663,7 +611,7 @@ fn render_followup_card(s: &AppState, k: &Kit) -> El {
                         .center_y()
                         .child(icon(&icons::SPEECH_BUBBLE, 16.0).color(c.text_accent))
                         .child(
-                            text("Follow-Up Discussion")
+                            text("Ask AI")
                                 .font(k.ty.ui_medium)
                                 .color(c.text_base),
                         )
@@ -674,12 +622,6 @@ fn render_followup_card(s: &AppState, k: &Kit) -> El {
                         })),
                 )
                 .child(target_seg),
-        )
-        .child(
-            text(mode_hint)
-                .font(k.ty.small)
-                .color(c.text_muted)
-                .wrap(),
         );
 
     if !s.active_follow_ups.is_empty() || s.follow_up_sending {
@@ -687,8 +629,8 @@ fn render_followup_card(s: &AppState, k: &Kit) -> El {
         for (idx, msg) in s.active_follow_ups.iter().enumerate() {
             let is_user = msg.role == FollowUpRole::User;
             let origin_pill = match msg.origin {
-                FollowUpOrigin::Remote => tone_pill(k, "Remote", &c.info),
-                FollowUpOrigin::Local => tone_pill(k, "Local Fork", &c.success),
+                FollowUpOrigin::Remote => tone_pill(k, "Cloud", &c.info),
+                FollowUpOrigin::Local => tone_pill(k, "Local", &c.success),
             };
             thread = thread.child(
                 col()
@@ -775,12 +717,8 @@ fn render_followup_card(s: &AppState, k: &Kit) -> El {
     }
 
     let placeholder = match s.follow_up_target {
-        FollowUpTarget::RemoteSession => {
-            "Ask the remote Pi session to dig deeper, verify an edge case, or refine a finding..."
-        }
-        FollowUpTarget::LocalFork => {
-            "Fork the session locally with `pi --fork` to inspect local files, tests, or callers..."
-        }
+        FollowUpTarget::RemoteSession => "Ask a follow-up question…",
+        FollowUpTarget::LocalFork => "Ask using local repository files…",
     };
 
     let can_send = !s.follow_up_edit.text.trim().is_empty()
@@ -791,9 +729,9 @@ fn render_followup_card(s: &AppState, k: &Kit) -> El {
     let send_label = if s.follow_up_sending && s.follow_up_target == FollowUpTarget::RemoteSession {
         "Steer Session"
     } else if s.follow_up_target == FollowUpTarget::LocalFork {
-        "Ask Local Fork"
+        "Ask Local"
     } else {
-        "Ask Remote Session"
+        "Ask Cloud"
     };
 
     let mut composer_actions = row().gap(8.0).center_y();
@@ -833,21 +771,7 @@ fn render_followup_card(s: &AppState, k: &Kit) -> El {
             .build(k)
             .key("followup-composer-input"),
     )
-    .child(
-        row()
-            .w_full()
-            .center_y()
-            .justify_between()
-            .flex_wrap()
-            .gap(8.0)
-            .child(
-                text("Follow-ups stay private; nothing is posted to GitHub until you explicitly publish.")
-                    .font(k.ty.small)
-                    .color(c.text_faint)
-                    .wrap(),
-            )
-            .child(composer_actions),
-    )
+    .child(row().w_full().center_y().justify_end().child(composer_actions))
 }
 
 fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) -> El {

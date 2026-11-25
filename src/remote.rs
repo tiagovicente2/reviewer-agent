@@ -27,6 +27,7 @@ use crate::model::{
 use crate::storage::{cache_dir, write_atomic_private};
 
 const API_PREFIX: &str = "/api/v1";
+pub const DEFAULT_REMOTE_SERVER_URL: &str = "https://reviewer.arpgg.io";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
