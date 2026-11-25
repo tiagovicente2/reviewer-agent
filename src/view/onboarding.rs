@@ -1,6 +1,6 @@
 use rune::{col, icon, row, text, El, Tx};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, SegmentedControl,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, SegmentedControl, TextInput,
 };
 use rune_theme_opencode::icons;
 
@@ -8,12 +8,13 @@ use crate::github::check_auth_status_uncached;
 use crate::model::{CodeAgent, ColorMode, ReviewLanguage, Tone};
 use crate::state::{AppState, BackgroundMsg, Screen};
 use crate::storage::save_app_settings_async;
-use crate::view::mono_small;
+use crate::view::settings::{remote_auth_messages, remote_connection_pill};
+use crate::view::{mono_small, scroll_y};
 
 pub fn view(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
 
-    let step_labels = ["1. GitHub CLI", "2. Coding Agent", "3. Preferences"];
+    let step_labels = ["1. GitHub & Server", "2. Coding Agent", "3. Preferences"];
     let step_seg = SegmentedControl::new(&step_labels, Some(s.onboarding_step.min(2)))
         .label("Onboarding progress")
         .width(None)
@@ -78,9 +79,9 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     let wizard_card = col()
         .key("onboarding-card")
         .w_full()
-        .max_w(580.0)
+        .max_w(640.0)
         .padding(24.0)
-        .gap(18.0)
+        .gap(16.0)
         .radius(k.radius.lg)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
@@ -100,7 +101,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                                 .color(c.text_base),
                         )
                         .child(
-                            text("Native Rune pull request review workspace powered by your local coding agents.")
+                            text("Pull request review workspace with optional Coolify pre-review server and local coding agents.")
                                 .font(k.ty.small)
                                 .color(c.text_muted)
                                 .wrap(),
@@ -111,18 +112,163 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .child(step_body)
         .child(nav_row);
 
-    col()
-        .key("onboarding-screen")
-        .w_full()
-        .h_full()
-        .padding(24.0)
-        .center()
-        .fill(c.page)
-        .child(wizard_card)
+    scroll_y(
+        col()
+            .key("onboarding-screen")
+            .w_full()
+            .min_h(620.0)
+            .padding(24.0)
+            .center()
+            .child(wizard_card),
+    )
+    .key("onboarding-scroll")
+    .w_full()
+    .h_full()
+    .min_h(0.0)
+    .fill(c.page)
 }
 
 fn render_github_step(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
+    let configured = s.is_remote_configured();
+    let has_session = s.settings.remote_session_token.is_some();
+
+    // 1. Remote Pre-Reviewer Server (Coolify) setup card
+    let url_input = TextInput::new(&s.remote_server_url_edit)
+        .label("Coolify Server URL")
+        .placeholder("https://reviewer.example.com")
+        .leading_icon(&icons::SERVER)
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.remote_server_url_edit)
+        .on_submit(|s: &mut AppState, _| s.trigger_remote_health_check())
+        .build(k)
+        .key("onboarding-remote-url-input");
+
+    let mut remote_actions = row().w_full().gap(8.0).flex_wrap().center_y();
+    if s.remote_auth_busy {
+        remote_actions = remote_actions.child(
+            Button::new("Cancel Sign-In")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .icon(k.glyph.close)
+                .on_press(|s: &mut AppState| s.cancel_remote_auth())
+                .build(k)
+                .key("onboarding-remote-cancel-btn"),
+        );
+    } else if configured {
+        remote_actions = remote_actions
+            .child(
+                Badge::new(format!(
+                    "Connected as @{}",
+                    s.settings.remote_github_login.as_deref().unwrap_or("user")
+                ))
+                .variant(BadgeVariant::Accent)
+                .build(k)
+                .key("onboarding-remote-connected-badge"),
+            )
+            .child(
+                Button::new("Disconnect")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.disconnect_remote(tx))
+                    .build(k)
+                    .key("onboarding-remote-disconnect-btn"),
+            );
+    } else {
+        remote_actions = remote_actions
+            .child(
+                Button::new("Sign in with GitHub (OAuth)")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::GITHUB)
+                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.trigger_remote_oauth_login(tx))
+                    .build(k)
+                    .key("onboarding-remote-oauth-btn"),
+            )
+            .child(
+                Button::new("Sign in with local `gh` & Share with Server")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .disabled(!s.auth.authenticated)
+                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                        s.trigger_remote_connect_with_gh(tx)
+                    })
+                    .build(k)
+                    .key("onboarding-remote-gh-share-btn"),
+            );
+    }
+
+    if !configured && !has_session {
+        remote_actions = remote_actions.child(
+            Button::new("Continue in Local-Only Mode")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut AppState| {
+                    s.set_remote_enabled(false);
+                    s.onboarding_step = 1;
+                })
+                .build(k)
+                .key("onboarding-local-only-btn"),
+        );
+    }
+
+    let mut remote_card = col()
+        .key("onboarding-remote-card")
+        .w_full()
+        .padding(14.0)
+        .gap(10.0)
+        .radius(k.radius.md)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .flex_wrap()
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(icon(&icons::SERVER, 16.0).color(c.text_accent))
+                        .child(
+                            text("Remote Pre-Reviewer Server (Coolify)")
+                                .font(k.ty.ui_medium)
+                                .color(c.text_base),
+                        ),
+                )
+                .child(remote_connection_pill(s, k)),
+        )
+        .child(
+            text("Optional: pair with your self-hosted pre-reviewer so PRs arrive reviewed automatically. Everything stays private on your server; publishing to GitHub always happens locally.")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(url_input.grow(1.0).min_w(0.0))
+                .child(
+                    Button::new("Check Server")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .icon(&icons::REFRESH)
+                        .on_press(|s: &mut AppState| s.trigger_remote_health_check())
+                        .build(k)
+                        .key("onboarding-remote-check-btn"),
+                ),
+        )
+        .child(remote_actions);
+
+    if let Some(msgs) = remote_auth_messages(s, k, "onboarding-remote") {
+        remote_card = remote_card.child(msgs);
+    }
+
+    // 2. Local GitHub CLI (`gh`) status card (used for local publishing + 1-click gh handoff)
     let status_badge = if s.auth.authenticated {
         Badge::new(format!(
             "Signed in as @{}",
@@ -144,78 +290,85 @@ fn render_github_step(s: &AppState, k: &Kit) -> El {
         .key("onboarding-step-gh")
         .w_full()
         .gap(12.0)
+        .child(remote_card)
         .child(
-            text("Connect GitHub CLI (`gh`)")
-                .font(k.ty.ui_medium)
-                .color(c.text_base),
-        )
-        .child(
-            text("Reviewer Agent uses your local `gh` session to fetch review requests, unified diffs, and publish inline comments.")
-                .font(k.ty.ui)
-                .color(c.text_muted)
-                .wrap(),
-        )
-        .child(
-            row()
+            col()
+                .key("onboarding-local-gh-card")
                 .w_full()
                 .padding(14.0)
+                .gap(10.0)
                 .radius(k.radius.md)
                 .fill(c.bg_base)
                 .border(1.0, c.border_weak)
-                .flex_wrap()
-                .gap(8.0)
-                .center_y()
-                .justify_between()
                 .child(
                     row()
+                        .w_full()
+                        .flex_wrap()
                         .gap(8.0)
-                        .min_w(0.0)
-                        .shrink()
                         .center_y()
-                        .child(icon(&icons::GITHUB, 18.0).color(c.icon_base))
-                        .child(status_badge),
+                        .justify_between()
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .min_w(0.0)
+                                .shrink()
+                                .center_y()
+                                .child(icon(&icons::GITHUB, 18.0).color(c.icon_base))
+                                .child(
+                                    text("Local GitHub CLI (`gh`)")
+                                        .font(k.ty.ui_medium)
+                                        .color(c.text_base),
+                                )
+                                .child(status_badge),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    Button::new(if s.auth_loading {
+                                        "Checking..."
+                                    } else {
+                                        "Re-check"
+                                    })
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .disabled(s.auth_loading)
+                                    .on_press(|s: &mut AppState| {
+                                        s.auth_loading = true;
+                                        s.spawn_bg(|tx, waker| {
+                                            let auth = check_auth_status_uncached();
+                                            let _ = tx.send(BackgroundMsg::AuthChecked(auth));
+                                            if let Some(w) = waker {
+                                                w();
+                                            }
+                                        });
+                                    })
+                                    .build(k),
+                                )
+                                .children(if !s.auth.authenticated {
+                                    Some(
+                                        Button::new(if s.auth_loading {
+                                            "Signing in..."
+                                        } else {
+                                            "Sign in with Browser"
+                                        })
+                                        .variant(ButtonVariant::Submit)
+                                        .control_size(ControlSize::Small)
+                                        .disabled(s.auth_loading)
+                                        .on_press(|s: &mut AppState| s.trigger_github_login())
+                                        .build(k),
+                                    )
+                                } else {
+                                    None
+                                }),
+                        ),
                 )
                 .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            Button::new(if s.auth_loading {
-                                "Checking..."
-                            } else {
-                                "Re-check"
-                            })
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .disabled(s.auth_loading)
-                            .on_press(|s: &mut AppState| {
-                                s.auth_loading = true;
-                                s.spawn_bg(|tx, waker| {
-                                    let auth = check_auth_status_uncached();
-                                    let _ = tx.send(BackgroundMsg::AuthChecked(auth));
-                                    if let Some(w) = waker {
-                                        w();
-                                    }
-                                });
-                            })
-                            .build(k),
-                        )
-                        .children(if !s.auth.authenticated {
-                            Some(
-                                Button::new(if s.auth_loading {
-                                    "Signing in..."
-                                } else {
-                                    "Sign in with Browser"
-                                })
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Small)
-                                .disabled(s.auth_loading)
-                                .on_press(|s: &mut AppState| s.trigger_github_login())
-                                .build(k),
-                            )
-                        } else {
-                            None
-                        }),
+                    text("Used locally to publish inline comments, approve or request changes, and share your token with Coolify when org OAuth is restricted.")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
                 ),
         );
 

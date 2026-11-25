@@ -253,7 +253,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     #[serde(default)]
@@ -276,6 +276,40 @@ pub struct AppSettings {
     pub auto_clone_repos: bool,
     #[serde(default)]
     pub local_repo_roots: Vec<String>,
+    /// Remote reviewer server integration (opt-in; local-only when disabled).
+    #[serde(default)]
+    pub remote_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_server_url: Option<String>,
+    /// Server-issued bearer token. Never log or display this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_github_login: Option<String>,
+}
+
+impl std::fmt::Debug for AppSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppSettings")
+            .field("color_mode", &self.color_mode)
+            .field("code_agent", &self.code_agent)
+            .field("model", &self.model)
+            .field("review_language", &self.review_language)
+            .field("review_export_directory", &self.review_export_directory)
+            .field("custom_instructions", &self.custom_instructions.len())
+            .field("onboarding_complete", &self.onboarding_complete)
+            .field("enable_local_codebase", &self.enable_local_codebase)
+            .field("auto_clone_repos", &self.auto_clone_repos)
+            .field("local_repo_roots", &self.local_repo_roots)
+            .field("remote_enabled", &self.remote_enabled)
+            .field("remote_server_url", &self.remote_server_url)
+            .field(
+                "remote_session_token",
+                &self.remote_session_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("remote_github_login", &self.remote_github_login)
+            .finish()
+    }
 }
 
 impl Default for AppSettings {
@@ -295,6 +329,10 @@ impl Default for AppSettings {
             enable_local_codebase: true,
             auto_clone_repos: true,
             local_repo_roots: Vec::new(),
+            remote_enabled: false,
+            remote_server_url: None,
+            remote_session_token: None,
+            remote_github_login: None,
         }
     }
 }
@@ -785,4 +823,391 @@ pub struct ErrorLogEntry {
     pub context: String,
     pub message: String,
     pub timestamp: String,
+}
+
+// ---------------------------------------------------------------------------
+// Remote reviewer server DTOs (`/api/v1`, camelCase on the wire)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteReviewStatus {
+    Queued,
+    Reviewing,
+    Ready,
+    Stale,
+    Failed,
+    #[default]
+    None,
+}
+
+impl RemoteReviewStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Reviewing => "reviewing",
+            Self::Ready => "ready",
+            Self::Stale => "stale",
+            Self::Failed => "failed",
+            Self::None => "none",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "Queued",
+            Self::Reviewing => "Reviewing",
+            Self::Ready => "Ready",
+            Self::Stale => "Stale",
+            Self::Failed => "Failed",
+            Self::None => "Not reviewed",
+        }
+    }
+
+    pub fn is_in_progress(self) -> bool {
+        matches!(self, Self::Queued | Self::Reviewing)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteInboxItem {
+    pub summary: GitHubPullRequestSummary,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub review_status: RemoteReviewStatus,
+    #[serde(default)]
+    pub last_reviewed_sha: Option<String>,
+    #[serde(default)]
+    pub finding_count: u32,
+    #[serde(default)]
+    pub high_or_critical_count: u32,
+    #[serde(default)]
+    pub verdict_recommendation: Option<VerdictRecommendation>,
+    #[serde(default)]
+    pub has_session: bool,
+    #[serde(default)]
+    pub review_error: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+impl RemoteInboxItem {
+    pub fn key(&self) -> String {
+        self.summary.key()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteInboxResponse {
+    #[serde(default)]
+    pub items: Vec<RemoteInboxItem>,
+}
+
+/// Wire form of a transcript entry: `{ kind, target, severity, text }`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTranscriptEntry {
+    pub kind: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub severity: Option<String>,
+    #[serde(default)]
+    pub text: String,
+}
+
+impl RemoteTranscriptEntry {
+    pub fn to_transcript_entry(&self) -> TranscriptEntry {
+        let kind = match self.kind.trim().to_ascii_lowercase().as_str() {
+            "prompt" => TranscriptKind::Prompt,
+            "thought" | "thinking" => TranscriptKind::Thought,
+            "check" | "tool" | "tool_use" => TranscriptKind::Check {
+                target: self
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string),
+            },
+            "finding" => TranscriptKind::Finding {
+                severity: self.severity.as_deref().and_then(ReviewSeverity::parse),
+            },
+            "summary" => TranscriptKind::Summary,
+            "output" => TranscriptKind::Output,
+            _ => TranscriptKind::Status,
+        };
+        TranscriptEntry {
+            kind,
+            text: self.text.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FollowUpRole {
+    #[default]
+    User,
+    Assistant,
+}
+
+/// Where a follow-up message was produced. The server may label its own
+/// messages either `"remote"` or `"server"`; both map to [`FollowUpOrigin::Remote`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FollowUpOrigin {
+    #[default]
+    #[serde(rename = "remote", alias = "server")]
+    Remote,
+    #[serde(rename = "local")]
+    Local,
+}
+
+/// Where the desktop app sends the next follow-up prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpTarget {
+    /// Durable Pi RPC session on the remote server (`POST /follow-up`).
+    #[default]
+    RemoteSession,
+    /// Local `pi --fork <remote.jsonl>` inside a read-only worktree.
+    LocalFork,
+}
+
+impl FollowUpTarget {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RemoteSession => "Remote session",
+            Self::LocalFork => "Local fork",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowUpMessage {
+    pub id: String,
+    #[serde(default)]
+    pub role: FollowUpRole,
+    #[serde(default)]
+    pub origin: FollowUpOrigin,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePrBundle {
+    pub details: GitHubPullRequestDetails,
+    #[serde(default)]
+    pub review_status: RemoteReviewStatus,
+    #[serde(default)]
+    pub last_reviewed_sha: Option<String>,
+    #[serde(default)]
+    pub review_error: Option<String>,
+    #[serde(default)]
+    pub review: Option<GeneratedReview>,
+    #[serde(default)]
+    pub transcript: Vec<RemoteTranscriptEntry>,
+    #[serde(default)]
+    pub follow_ups: Vec<FollowUpMessage>,
+    #[serde(default)]
+    pub has_session: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteHealthResponse {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub watcher_active: bool,
+    #[serde(default)]
+    pub authenticated_user: Option<String>,
+    #[serde(default)]
+    pub oauth_configured: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOAuthInitResponse {
+    #[serde(default)]
+    pub oauth_configured: bool,
+    #[serde(default)]
+    pub login_id: Option<String>,
+    #[serde(default)]
+    pub authorize_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteOAuthPollStatus {
+    #[default]
+    Pending,
+    Complete,
+    Error,
+}
+
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteOAuthPollResponse {
+    #[serde(default)]
+    pub status: RemoteOAuthPollStatus,
+    #[serde(default)]
+    pub session_token: Option<String>,
+    #[serde(default)]
+    pub github_login: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteOAuthPollResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteOAuthPollResponse")
+            .field("status", &self.status)
+            .field("session_token", &self.session_token.as_ref().map(|_| "<redacted>"))
+            .field("github_login", &self.github_login)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteTokenLoginResponse {
+    pub session_token: String,
+    pub github_login: String,
+}
+
+impl std::fmt::Debug for RemoteTokenLoginResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteTokenLoginResponse")
+            .field("session_token", &"<redacted>")
+            .field("github_login", &self.github_login)
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteMeResponse {
+    pub github_login: String,
+    #[serde(default)]
+    pub watcher_active: bool,
+    #[serde(default)]
+    pub poll_interval_secs: u64,
+    #[serde(default)]
+    pub tracked_pr_count: u64,
+    #[serde(default)]
+    pub ready_review_count: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteFollowUpResponse {
+    pub follow_up_id: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// Generic `202 Accepted` body: `{ "status": "queued" | "syncing" }`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteStatusResponse {
+    #[serde(default)]
+    pub status: String,
+}
+
+/// `mode` of `POST /follow-up`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpMode {
+    #[default]
+    FollowUp,
+    Steer,
+}
+
+/// The 7 Server-Sent Events streamed by `GET /api/v1/events`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemoteServerEvent {
+    InboxUpdated,
+    PrStatus {
+        repo: String,
+        number: u64,
+        review_status: RemoteReviewStatus,
+        head_sha: Option<String>,
+        error: Option<String>,
+    },
+    Transcript {
+        repo: String,
+        number: u64,
+        entry: RemoteTranscriptEntry,
+    },
+    FollowUpDelta {
+        repo: String,
+        number: u64,
+        follow_up_id: String,
+        delta: String,
+    },
+    FollowUpDone {
+        repo: String,
+        number: u64,
+        follow_up_id: String,
+        message: FollowUpMessage,
+    },
+    ReviewReady {
+        repo: String,
+        number: u64,
+        head_sha: Option<String>,
+    },
+    ReviewFailed {
+        repo: String,
+        number: u64,
+        error: Option<String>,
+    },
+}
+
+impl RemoteServerEvent {
+    /// `owner/repo#number` for PR-scoped events, `None` for `inbox_updated`.
+    pub fn pr_key(&self) -> Option<String> {
+        match self {
+            Self::InboxUpdated => None,
+            Self::PrStatus { repo, number, .. }
+            | Self::Transcript { repo, number, .. }
+            | Self::FollowUpDelta { repo, number, .. }
+            | Self::FollowUpDone { repo, number, .. }
+            | Self::ReviewReady { repo, number, .. }
+            | Self::ReviewFailed { repo, number, .. } => Some(format!("{repo}#{number}")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RemoteConnectionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Error(String),
+}
+
+impl RemoteConnectionState {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected)
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Disconnected => "Disconnected",
+            Self::Connecting => "Connecting…",
+            Self::Connected => "Connected",
+            Self::Error(err) => err.as_str(),
+        }
+    }
 }

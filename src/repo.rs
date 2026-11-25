@@ -460,15 +460,25 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 }
 
 fn read_repo_guidelines(worktree_path: &Path) -> Option<String> {
+    let canon_wt = fs::canonicalize(worktree_path).ok()?;
     let mut parts = Vec::new();
     let mut total = 0usize;
 
     for name in ["AGENTS.md", "CLAUDE.md"] {
         let candidate = worktree_path.join(name);
-        if !candidate.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&candidate) else {
+        let Ok(canon) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if !canon.starts_with(&canon_wt) {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&canon) else {
             continue;
         };
         let trimmed = raw.trim();

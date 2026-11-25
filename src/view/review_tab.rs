@@ -5,11 +5,15 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::model::{ReviewContextMode, ReviewFinding, ReviewSeverity, ReviewSubmitEvent};
+use crate::model::{
+    FollowUpOrigin, FollowUpRole, FollowUpTarget, RemoteReviewStatus, ReviewContextMode,
+    ReviewFinding, ReviewSeverity, ReviewSubmitEvent,
+};
 use crate::policy::{
     get_review_submission_policy, is_publishable_finding, ReviewSubmissionPolicyInput,
 };
 use crate::state::{ActiveModal, AppState, FindingFilter};
+use crate::view::settings::{remote_review_pill, tone_pill};
 use crate::view::{mono_small, scroll_y, severity_colors, severity_pill, verdict_pill};
 
 pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
@@ -20,6 +24,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
 
     let Some(review) = &s.active_review else {
         let is_generating = s.review_generating_key.is_some();
+        let remote_busy = s.active_pr_remote_status.is_in_progress();
         let mut empty_col = col()
             .key("review-tab-empty")
             .w_full()
@@ -28,9 +33,14 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
             .padding(24.0)
             .gap(12.0)
             .child(icon(&icons::BRAIN, 28.0).color(c.icon_muted))
+            .children(remote_review_pill(k, s.active_pr_remote_status))
             .child(
                 text(if is_generating {
                     "Generating AI review..."
+                } else if s.active_pr_remote_status == RemoteReviewStatus::Reviewing {
+                    "Remote server is pre-reviewing this pull request..."
+                } else if s.active_pr_remote_status == RemoteReviewStatus::Queued {
+                    "Queued for pre-review on remote server..."
                 } else {
                     "No AI review generated for this pull request yet"
                 })
@@ -52,7 +62,11 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .color(c.text_muted),
             );
 
-        if let Some(err) = &s.review_generation_error {
+        if let Some(err) = s
+            .review_generation_error
+            .as_ref()
+            .or(s.active_pr_remote_review_error.as_ref())
+        {
             empty_col = empty_col.child(
                 col()
                     .key("review-empty-error")
@@ -71,7 +85,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
             );
         }
 
-        let mut action_row = row().gap(8.0).center_y().child(
+        let mut action_row = row().gap(8.0).flex_wrap().center_y().child(
             Button::new(if is_generating {
                 "Streaming Review..."
             } else {
@@ -87,6 +101,25 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
             .build(k)
             .key("empty-run-review-btn"),
         );
+
+        if s.is_remote_configured() {
+            action_row = action_row.child(
+                Button::new(if remote_busy {
+                    "Pre-reviewing on Server..."
+                } else {
+                    "Pre-review on Server"
+                })
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::SERVER)
+                .disabled(remote_busy)
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                    s.trigger_remote_rereview(tx);
+                })
+                .build(k)
+                .key("empty-remote-rereview-btn"),
+            );
+        }
 
         if is_generating {
             if let Some(last) = s.review_transcript.last() {
@@ -212,6 +245,84 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
     }
 
     // 2. Verdict & Summary Card
+    let mut summary_badges = row()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(verdict_pill(k, review.verdict_recommendation))
+        .child(severity_pill(k, review.severity))
+        .child(
+            Badge::new(review.model_label.clone())
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        );
+    if let Some(mode) = review.context_mode {
+        let variant = match mode {
+            ReviewContextMode::LocalWorktree => BadgeVariant::Accent,
+            ReviewContextMode::CachedCloneWorktree => BadgeVariant::Subtle,
+            ReviewContextMode::DiffOnly => BadgeVariant::Neutral,
+        };
+        summary_badges = summary_badges.child(
+            Badge::new(mode.label())
+                .variant(variant)
+                .build(k)
+                .key("review-context-mode-badge"),
+        );
+    }
+    if let Some(remote_pill) = remote_review_pill(k, s.active_pr_remote_status) {
+        summary_badges = summary_badges.child(remote_pill.key("review-remote-status-badge"));
+    }
+    if s.active_pr_has_remote_session {
+        summary_badges = summary_badges.child(
+            Badge::new("Remote Session")
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .key("review-remote-session-badge"),
+        );
+    }
+    summary_badges = summary_badges.child(
+        text(format!(
+            "SHA {}",
+            &review.reviewed_head_sha[..review.reviewed_head_sha.len().min(7)]
+        ))
+        .font(mono_small(k))
+        .color(c.text_faint),
+    );
+
+    let mut summary_actions = row().gap(6.0).center_y().flex_wrap().child(
+        Button::new("Export .md")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .icon(&icons::DOWNLOAD)
+            .on_press(|s: &mut AppState| s.trigger_export_review())
+            .build(k)
+            .key("review-export-btn"),
+    );
+    if s.is_remote_configured() {
+        summary_actions = summary_actions.child(
+            Button::new("Re-review on Server")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .icon(&icons::SERVER)
+                .disabled(s.active_pr_remote_status.is_in_progress())
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.trigger_remote_rereview(tx))
+                .build(k)
+                .key("review-remote-rereview-btn"),
+        );
+    }
+    summary_actions = summary_actions.child(
+        Button::new("Regenerate")
+            .variant(ButtonVariant::Neutral)
+            .control_size(ControlSize::Small)
+            .icon(&icons::REFRESH)
+            .disabled(s.review_generating_key.is_some())
+            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                s.start_generate_review(tx);
+            })
+            .build(k)
+            .key("review-regenerate-btn"),
+    );
+
     let summary_card = col()
         .key("review-verdict-card")
         .w_full()
@@ -227,64 +338,8 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .justify_between()
                 .flex_wrap()
                 .gap(8.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(verdict_pill(k, review.verdict_recommendation))
-                        .child(severity_pill(k, review.severity))
-                        .child(
-                            Badge::new(review.model_label.clone())
-                                .variant(BadgeVariant::Subtle)
-                                .build(k),
-                        )
-                        .children(review.context_mode.map(|mode| {
-                            let variant = match mode {
-                                ReviewContextMode::LocalWorktree => BadgeVariant::Accent,
-                                ReviewContextMode::CachedCloneWorktree => BadgeVariant::Subtle,
-                                ReviewContextMode::DiffOnly => BadgeVariant::Neutral,
-                            };
-                            Badge::new(mode.label())
-                                .variant(variant)
-                                .build(k)
-                                .key("review-context-mode-badge")
-                        }))
-                        .child(
-                            text(format!(
-                                "SHA {}",
-                                &review.reviewed_head_sha
-                                    [..review.reviewed_head_sha.len().min(7)]
-                            ))
-                            .font(mono_small(k))
-                            .color(c.text_faint),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            Button::new("Export .md")
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .icon(&icons::DOWNLOAD)
-                                .on_press(|s: &mut AppState| s.trigger_export_review())
-                                .build(k)
-                                .key("review-export-btn"),
-                        )
-                        .child(
-                            Button::new("Regenerate")
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Small)
-                                .icon(&icons::REFRESH)
-                                .disabled(s.review_generating_key.is_some())
-                                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
-                                    s.start_generate_review(tx);
-                                })
-                                .build(k)
-                                .key("review-regenerate-btn"),
-                        ),
-                ),
+                .child(summary_badges)
+                .child(summary_actions),
         )
         .child(
             text(review.summary.clone())
@@ -294,6 +349,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         );
 
     content = content.child(summary_card);
+    content = content.child(render_followup_card(s, k));
 
     // 3. Submit Review to GitHub Card (single-pass finding tallies)
     let mut actionable_count = 0usize;
@@ -543,6 +599,252 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
+}
+
+fn render_followup_card(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let target_idx = match s.follow_up_target {
+        FollowUpTarget::RemoteSession => Some(0),
+        FollowUpTarget::LocalFork => Some(1),
+    };
+    let target_seg = SegmentedControl::new(
+        &["Remote Pi Session", "Local Fork (Local Files)"],
+        target_idx,
+    )
+    .label("Follow-up target")
+    .fit()
+    .on_pick(|s: &mut AppState, idx, _| {
+        s.follow_up_target = match idx {
+            1 => FollowUpTarget::LocalFork,
+            _ => FollowUpTarget::RemoteSession,
+        };
+    })
+    .build(k)
+    .key("followup-target-segmented");
+
+    let mode_hint = match s.follow_up_target {
+        FollowUpTarget::RemoteSession => {
+            if s.is_remote_configured() {
+                "Sends into the durable Pi RPC session on your Coolify server and streams live over SSE."
+            } else {
+                "Remote server not connected. Connect in Settings or switch to Local Fork (Local Files)."
+            }
+        }
+        FollowUpTarget::LocalFork => {
+            if s.active_pr_has_remote_session {
+                "Downloads the remote .jsonl session and runs `pi --fork` locally inside a detached read-only worktree."
+            } else {
+                "Runs Pi locally inside a detached read-only worktree with full access to your local repository files."
+            }
+        }
+    };
+
+    let mut card = col()
+        .key("review-followup-card")
+        .w_full()
+        .padding(16.0)
+        .gap(12.0)
+        .radius(k.radius.md)
+        .fill(c.layer_01)
+        .border(1.0, c.border_weak)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .flex_wrap()
+                .gap(8.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(icon(&icons::SPEECH_BUBBLE, 16.0).color(c.text_accent))
+                        .child(
+                            text("Follow-Up Discussion")
+                                .font(k.ty.ui_medium)
+                                .color(c.text_base),
+                        )
+                        .children((!s.active_follow_ups.is_empty()).then(|| {
+                            Badge::new(format!("{}", s.active_follow_ups.len()))
+                                .variant(BadgeVariant::Subtle)
+                                .build(k)
+                        })),
+                )
+                .child(target_seg),
+        )
+        .child(
+            text(mode_hint)
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+
+    if !s.active_follow_ups.is_empty() || s.follow_up_sending {
+        let mut thread = col().key("followup-thread").w_full().gap(8.0);
+        for (idx, msg) in s.active_follow_ups.iter().enumerate() {
+            let is_user = msg.role == FollowUpRole::User;
+            let origin_pill = match msg.origin {
+                FollowUpOrigin::Remote => tone_pill(k, "Remote", &c.info),
+                FollowUpOrigin::Local => tone_pill(k, "Local Fork", &c.success),
+            };
+            thread = thread.child(
+                col()
+                    .key(format!("followup-msg-{idx}-{}", msg.id))
+                    .w_full()
+                    .padding(10.0)
+                    .gap(6.0)
+                    .radius(k.radius.sm)
+                    .fill(if is_user { c.layer_02 } else { c.bg_base })
+                    .border(0.5, c.border_weak)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(
+                                row()
+                                    .gap(6.0)
+                                    .center_y()
+                                    .child(
+                                        text(if is_user { "You" } else { "AI Reviewer" })
+                                            .font(k.ty.small_medium)
+                                            .color(if is_user {
+                                                c.text_base
+                                            } else {
+                                                c.text_accent
+                                            }),
+                                    )
+                                    .child(origin_pill),
+                            )
+                            .children((!msg.created_at.trim().is_empty()).then(|| {
+                                text(msg.created_at.clone())
+                                    .font(mono_small(k))
+                                    .color(c.text_faint)
+                            })),
+                    )
+                    .child(
+                        text(msg.text.clone())
+                            .font(k.ty.ui)
+                            .color(c.text_base)
+                            .wrap(),
+                    ),
+            );
+        }
+
+        if s.follow_up_sending {
+            let status_line = s
+                .follow_up_status
+                .as_deref()
+                .unwrap_or("Streaming response…");
+            let mut live_box = col()
+                .key("followup-streaming-box")
+                .w_full()
+                .padding(10.0)
+                .gap(6.0)
+                .radius(k.radius.sm)
+                .fill(c.info.bg)
+                .border(0.5, c.info.border)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::REFRESH, 12.0).color(c.info.fg))
+                        .child(
+                            text(status_line.to_string())
+                                .font(k.ty.small_medium)
+                                .color(c.info.fg)
+                                .wrap(),
+                        ),
+                );
+            if !s.follow_up_streaming_text.trim().is_empty() {
+                live_box = live_box.child(
+                    text(s.follow_up_streaming_text.clone())
+                        .font(k.ty.ui)
+                        .color(c.text_base)
+                        .wrap(),
+                );
+            }
+            thread = thread.child(live_box);
+        }
+
+        card = card.child(thread);
+    }
+
+    let placeholder = match s.follow_up_target {
+        FollowUpTarget::RemoteSession => {
+            "Ask the remote Pi session to dig deeper, verify an edge case, or refine a finding..."
+        }
+        FollowUpTarget::LocalFork => {
+            "Fork the session locally with `pi --fork` to inspect local files, tests, or callers..."
+        }
+    };
+
+    let can_send = !s.follow_up_edit.text.trim().is_empty()
+        && match s.follow_up_target {
+            FollowUpTarget::RemoteSession => s.is_remote_configured(),
+            FollowUpTarget::LocalFork => !s.follow_up_sending,
+        };
+    let send_label = if s.follow_up_sending && s.follow_up_target == FollowUpTarget::RemoteSession {
+        "Steer Session"
+    } else if s.follow_up_target == FollowUpTarget::LocalFork {
+        "Ask Local Fork"
+    } else {
+        "Ask Remote Session"
+    };
+
+    let mut composer_actions = row().gap(8.0).center_y();
+    if s.follow_up_sending {
+        composer_actions = composer_actions.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .icon(k.glyph.close)
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.cancel_follow_up(tx))
+                .build(k)
+                .key("followup-cancel-btn"),
+        );
+    }
+    composer_actions = composer_actions.child(
+        Button::new(send_label)
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .icon(if s.follow_up_target == FollowUpTarget::LocalFork {
+                &icons::FORK
+            } else {
+                &icons::SERVER
+            })
+            .disabled(!can_send)
+            .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.send_follow_up(tx))
+            .build(k)
+            .key("followup-send-btn"),
+    );
+
+    card.child(
+        TextArea::new(&s.follow_up_edit)
+            .label("Follow-up prompt")
+            .placeholder(placeholder)
+            .rows(2)
+            .width(None)
+            .on_edit(|s: &mut AppState| &mut s.follow_up_edit)
+            .build(k)
+            .key("followup-composer-input"),
+    )
+    .child(
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .flex_wrap()
+            .gap(8.0)
+            .child(
+                text("Follow-ups stay private; nothing is posted to GitHub until you explicitly publish.")
+                    .font(k.ty.small)
+                    .color(c.text_faint)
+                    .wrap(),
+            )
+            .child(composer_actions),
+    )
 }
 
 fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) -> El {

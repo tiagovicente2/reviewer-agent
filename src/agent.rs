@@ -841,6 +841,229 @@ where
     Ok(review)
 }
 
+// ---------------------------------------------------------------------------
+// Local follow-up on a forked remote Pi session
+// ---------------------------------------------------------------------------
+
+/// Live progress from [`run_local_followup_with_fork_cancellable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalFollowUpEvent {
+    /// Worktree / session preparation status.
+    Status(String),
+    /// A read-only tool call made by Pi (read, grep, find, ls).
+    ToolUse(TranscriptEntry),
+    /// Incremental assistant text.
+    TextDelta(String),
+}
+
+/// Builds the `pi` arguments for a local follow-up. With a downloaded remote
+/// session the conversation continues via `--fork <session.jsonl>`; without one
+/// Pi runs ephemerally (`--no-session`). Tools are read-only and only enabled
+/// when an isolated worktree is mounted.
+pub fn build_local_followup_args(
+    model: Option<&str>,
+    session_path: Option<&Path>,
+    has_worktree: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(session) = session_path {
+        args.push("--fork".to_string());
+        args.push(session.to_string_lossy().into_owned());
+    }
+    args.push("-p".to_string());
+    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty() && *m != "pi-agent") {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
+    args.extend(["--mode".to_string(), "json".to_string()]);
+    if has_worktree {
+        args.extend(["--tools".to_string(), "read,grep,find,ls".to_string()]);
+    } else {
+        args.push("--no-tools".to_string());
+    }
+    args.extend([
+        "--no-extensions".to_string(),
+        "--no-skills".to_string(),
+        "--no-prompt-templates".to_string(),
+        "--no-context-files".to_string(),
+        "--no-mcp".to_string(),
+    ]);
+    if session_path.is_none() {
+        args.push("--no-session".to_string());
+    }
+    args
+}
+
+fn build_local_followup_prompt(
+    details: &GitHubPullRequestDetails,
+    prompt: &str,
+    has_session: bool,
+    has_worktree: bool,
+) -> String {
+    if has_session {
+        return prompt.trim().to_string();
+    }
+    let context = if has_worktree {
+        "The current directory is a read-only checkout of the PR head; use read/grep/find/ls to inspect code."
+    } else {
+        "No repository checkout is available; answer from the PR context only."
+    };
+    format!(
+        "You are answering a follow-up question about GitHub pull request {}#{} \"{}\" (head {}).\n{context}\nDo not modify files.\n\nQuestion:\n{}",
+        details.repo,
+        details.pull_request_number,
+        details.title,
+        details.short_head_sha(),
+        prompt.trim()
+    )
+}
+
+/// Runs a follow-up prompt locally with Pi, forking the remote review session
+/// (`pi --fork <remote.jsonl>`) inside an isolated, detached, read-only
+/// worktree of the PR head. User branches and dirty files are never touched;
+/// if no worktree can be prepared the follow-up continues without tools. The
+/// worktree is removed when this returns. Returns the final assistant text.
+pub fn run_local_followup_with_fork_cancellable<F>(
+    details: &GitHubPullRequestDetails,
+    settings: &AppSettings,
+    session_path: Option<&Path>,
+    prompt: &str,
+    cancel: Option<&AtomicBool>,
+    mut on_event: F,
+) -> Result<String, String>
+where
+    F: FnMut(LocalFollowUpEvent),
+{
+    if prompt.trim().is_empty() {
+        return Err("Follow-up message is empty.".to_string());
+    }
+    let session_path = session_path.filter(|p| p.is_file());
+
+    let mut worktree_guard = None;
+    if settings.enable_local_codebase && !details.head_sha.trim().is_empty() {
+        on_event(LocalFollowUpEvent::Status(format!(
+            "Preparing isolated read-only worktree for {}...",
+            details.repo
+        )));
+        match prepare_review_worktree(
+            &details.repo,
+            details.pull_request_number,
+            &details.head_sha,
+            settings,
+            cancel,
+            |msg| on_event(LocalFollowUpEvent::Status(msg.to_string())),
+        ) {
+            Ok(wt) => {
+                on_event(LocalFollowUpEvent::Status(format!(
+                    "Mounted worktree at `{}`.",
+                    wt.path.display()
+                )));
+                worktree_guard = Some(wt);
+            }
+            Err(err) => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    return Err(err);
+                }
+                on_event(LocalFollowUpEvent::Status(format!(
+                    "Worktree unavailable ({err}); continuing without repository tools."
+                )));
+            }
+        }
+    }
+
+    let worktree_path = worktree_guard.as_ref().map(|w| w.path.as_path());
+    let model = (settings.code_agent == CodeAgent::Pi)
+        .then(|| {
+            settings
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
+    let args = build_local_followup_args(model, session_path, worktree_path.is_some());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let stdin_payload =
+        build_local_followup_prompt(details, prompt, session_path.is_some(), worktree_path.is_some());
+
+    on_event(LocalFollowUpEvent::Status(if session_path.is_some() {
+        "Forking remote review session locally with Pi...".to_string()
+    } else {
+        "No remote session available; running a fresh local Pi follow-up...".to_string()
+    }));
+
+    let mut accumulated_text = String::new();
+    let mut fallback_final_text: Option<String> = None;
+    let mut protocol_error: Option<String> = None;
+    let mut last_status: Option<String> = None;
+
+    let res = run_command_streaming_in_dir(
+        "pi",
+        &arg_refs,
+        worktree_path,
+        Some(&stdin_payload),
+        &[("PI_SKIP_VERSION_CHECK", "1")],
+        Duration::from_secs(REVIEW_TIMEOUT_SECS),
+        cancel,
+        false,
+        |raw_line| {
+            for ev in inspect_agent_stream_line(CodeAgent::Pi, raw_line) {
+                match ev {
+                    AgentStreamEvent::Delta(delta) => {
+                        accumulated_text.push_str(&delta);
+                        on_event(LocalFollowUpEvent::TextDelta(delta));
+                    }
+                    AgentStreamEvent::FinalText(text) => {
+                        if !text.trim().is_empty() {
+                            fallback_final_text = Some(text);
+                        }
+                    }
+                    AgentStreamEvent::Status(status) => {
+                        if last_status.as_deref() != Some(&status) {
+                            last_status = Some(status.clone());
+                            on_event(LocalFollowUpEvent::Status(status));
+                        }
+                    }
+                    AgentStreamEvent::ToolUse { tool, target } => {
+                        on_event(LocalFollowUpEvent::ToolUse(format_tool_use_entry(
+                            &tool,
+                            target.as_deref(),
+                        )));
+                    }
+                    AgentStreamEvent::Error(err) => {
+                        if !err.trim().is_empty() {
+                            protocol_error = Some(err);
+                        }
+                    }
+                }
+            }
+        },
+    );
+    drop(worktree_guard);
+    let res = res?;
+
+    if !res.is_success() {
+        return Err(protocol_error.unwrap_or_else(|| {
+            if !res.stderr.trim().is_empty() {
+                res.stderr.trim().to_string()
+            } else {
+                format!("`pi` exited with code {}.", res.exit_code)
+            }
+        }));
+    }
+
+    let text = if !accumulated_text.trim().is_empty() {
+        accumulated_text
+    } else if let Some(text) = fallback_final_text {
+        text
+    } else if let Some(err) = protocol_error {
+        return Err(err);
+    } else {
+        return Err("`pi` completed without producing a follow-up answer.".to_string());
+    };
+    Ok(text.trim().to_string())
+}
+
 fn contains_ndjson_review_events(raw: &str) -> bool {
     raw.lines().any(|line| {
         let trimmed = line.trim();
@@ -2004,6 +2227,63 @@ mod tests {
         );
         assert!(!oc_wt_args.contains(&"--pure".to_string()));
         assert!(!oc_wt_args.contains(&"--model".to_string()));
+    }
+
+    #[test]
+    fn builds_local_followup_fork_invocation() {
+        let session = Path::new("/cache/remote-sessions/o__r__7.jsonl");
+        let args = build_local_followup_args(Some("anthropic/sonnet"), Some(session), true);
+        assert_eq!(
+            args,
+            vec![
+                "--fork",
+                "/cache/remote-sessions/o__r__7.jsonl",
+                "-p",
+                "--model",
+                "anthropic/sonnet",
+                "--mode",
+                "json",
+                "--tools",
+                "read,grep,find,ls",
+                "--no-extensions",
+                "--no-skills",
+                "--no-prompt-templates",
+                "--no-context-files",
+                "--no-mcp",
+            ]
+        );
+
+        // Default Pi model is omitted; without a session Pi runs ephemerally.
+        let no_session = build_local_followup_args(Some("pi-agent"), None, true);
+        assert!(!no_session.contains(&"--fork".to_string()));
+        assert!(!no_session.contains(&"--model".to_string()));
+        assert_eq!(no_session.last().map(String::as_str), Some("--no-session"));
+        assert!(no_session.contains(&"read,grep,find,ls".to_string()));
+
+        // Without a worktree no repository tools are exposed.
+        let no_wt = build_local_followup_args(None, Some(session), false);
+        assert!(no_wt.contains(&"--no-tools".to_string()));
+        assert!(!no_wt.contains(&"--tools".to_string()));
+        assert!(!no_wt.contains(&"--no-session".to_string()));
+    }
+
+    #[test]
+    fn local_followup_prompt_adds_pr_context_only_without_session() {
+        let details = GitHubPullRequestDetails {
+            repo: "o/r".into(),
+            pull_request_number: 7,
+            title: "Fix queue".into(),
+            head_sha: "abcdef123456".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_local_followup_prompt(&details, "  Why?  ", true, true),
+            "Why?"
+        );
+        let fresh = build_local_followup_prompt(&details, "Why?", false, true);
+        assert!(fresh.contains("o/r#7"));
+        assert!(fresh.contains("abcdef1"));
+        assert!(fresh.ends_with("Why?"));
     }
 
     #[test]

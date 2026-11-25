@@ -156,6 +156,37 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    write_atomic_with_mode(path, content, false)
+}
+
+/// Like [`write_atomic`] but restricts the file to the owner (`0o600` on Unix)
+/// before it becomes visible, for files holding secrets such as session tokens.
+pub fn write_atomic_private(path: &Path, content: &str) -> Result<(), String> {
+    write_atomic_with_mode(path, content, true)
+}
+
+fn write_temp_file(tmp: &Path, content: &str, private: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = opts.open(tmp)?;
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(content.as_bytes())?;
+    file.flush()
+}
+
+fn write_atomic_with_mode(path: &Path, content: &str, private: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create directory `{}`: {e}", parent.display()))?;
@@ -167,8 +198,10 @@ pub fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
         .and_then(|n| n.to_str())
         .unwrap_or("data");
     let tmp = path.with_file_name(format!(".{base_name}.{pid}.{seq}.tmp"));
-    fs::write(&tmp, content)
-        .map_err(|e| format!("Failed to write temp file `{}`: {e}", tmp.display()))?;
+    write_temp_file(&tmp, content, private).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("Failed to write temp file `{}`: {e}", tmp.display())
+    })?;
     if let Err(err) = fs::rename(&tmp, path) {
         if cfg!(windows) && path.exists() {
             let _ = fs::remove_file(path);
@@ -265,6 +298,20 @@ pub fn load_app_settings_from(path: &Path) -> AppSettings {
         .unwrap_or_default();
     let local_repo_roots = normalize_repo_roots(&raw_roots);
 
+    let remote_enabled = val
+        .get("remoteEnabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let remote_server_url = normalize_remote_server_url(
+        val.get("remoteServerUrl").and_then(|v| v.as_str()),
+    );
+    let remote_session_token = normalize_optional_text(
+        val.get("remoteSessionToken").and_then(|v| v.as_str()),
+    );
+    let remote_github_login = normalize_optional_text(
+        val.get("remoteGithubLogin").and_then(|v| v.as_str()),
+    );
+
     let custom_instructions = get_reviewer_instructions_for_dir(
         path.parent().unwrap_or_else(|| Path::new(".")),
     );
@@ -280,7 +327,25 @@ pub fn load_app_settings_from(path: &Path) -> AppSettings {
         enable_local_codebase,
         auto_clone_repos,
         local_repo_roots,
+        remote_enabled,
+        remote_server_url,
+        remote_session_token,
+        remote_github_login,
     }
+}
+
+fn normalize_optional_text(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Trims whitespace and trailing slashes so `https://host/` and `https://host`
+/// persist identically. Full scheme validation lives in `remote::normalize_base_url`.
+pub fn normalize_remote_server_url(raw: Option<&str>) -> Option<String> {
+    raw.map(|s| s.trim().trim_end_matches('/').trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn normalize_repo_roots(items: &[String]) -> Vec<String> {
@@ -323,6 +388,10 @@ pub fn save_app_settings_to(path: &Path, settings: &AppSettings) -> Result<AppSe
         enable_local_codebase: settings.enable_local_codebase,
         auto_clone_repos: settings.auto_clone_repos,
         local_repo_roots: normalize_repo_roots(&settings.local_repo_roots),
+        remote_enabled: settings.remote_enabled,
+        remote_server_url: normalize_remote_server_url(settings.remote_server_url.as_deref()),
+        remote_session_token: normalize_optional_text(settings.remote_session_token.as_deref()),
+        remote_github_login: normalize_optional_text(settings.remote_github_login.as_deref()),
     };
 
     #[derive(Serialize)]
@@ -340,6 +409,14 @@ pub fn save_app_settings_to(path: &Path, settings: &AppSettings) -> Result<AppSe
         auto_clone_repos: bool,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         local_repo_roots: &'a Vec<String>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        remote_enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_server_url: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_session_token: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        remote_github_login: &'a Option<String>,
     }
 
     let payload = StoredSettings {
@@ -352,11 +429,16 @@ pub fn save_app_settings_to(path: &Path, settings: &AppSettings) -> Result<AppSe
         enable_local_codebase: normalized.enable_local_codebase,
         auto_clone_repos: normalized.auto_clone_repos,
         local_repo_roots: &normalized.local_repo_roots,
+        remote_enabled: normalized.remote_enabled,
+        remote_server_url: &normalized.remote_server_url,
+        remote_session_token: &normalized.remote_session_token,
+        remote_github_login: &normalized.remote_github_login,
     };
 
     let json = serde_json::to_string_pretty(&payload)
         .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-    write_atomic(path, &format!("{json}\n"))?;
+    // settings.json may hold the remote session token: keep it owner-only.
+    write_atomic_private(path, &format!("{json}\n"))?;
     Ok(normalized)
 }
 
@@ -1306,6 +1388,74 @@ mod tests {
         assert!(!reloaded.enable_local_codebase);
         assert!(!reloaded.auto_clone_repos);
         assert_eq!(reloaded.local_repo_roots, vec!["~/Projects", "/work/repos"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_settings_round_trips_remote_fields_with_private_permissions() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "reviewer-agent-remote-settings-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Legacy settings without remote keys default to local-only mode.
+        fs::write(&path, r#"{"colorMode":"dark"}"#).unwrap();
+        let legacy = load_app_settings_from(&path);
+        assert!(!legacy.remote_enabled);
+        assert_eq!(legacy.remote_server_url, None);
+        assert_eq!(legacy.remote_session_token, None);
+        assert_eq!(legacy.remote_github_login, None);
+        assert!(legacy.enable_local_codebase);
+
+        let updated = AppSettings {
+            remote_enabled: true,
+            remote_server_url: Some("  https://reviewer.example.com/// ".into()),
+            remote_session_token: Some(" sess-123 ".into()),
+            remote_github_login: Some("octocat".into()),
+            ..legacy
+        };
+        let saved = save_app_settings_to(&path, &updated).unwrap();
+        assert!(saved.remote_enabled);
+        assert_eq!(saved.remote_server_url.as_deref(), Some("https://reviewer.example.com"));
+        assert_eq!(saved.remote_session_token.as_deref(), Some("sess-123"));
+
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"remoteServerUrl\": \"https://reviewer.example.com\""));
+        assert!(raw.contains("\"remoteEnabled\": true"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let reloaded = load_app_settings_from(&path);
+        assert!(reloaded.remote_enabled);
+        assert_eq!(reloaded.remote_server_url.as_deref(), Some("https://reviewer.example.com"));
+        assert_eq!(reloaded.remote_session_token.as_deref(), Some("sess-123"));
+        assert_eq!(reloaded.remote_github_login.as_deref(), Some("octocat"));
+        assert!(!format!("{reloaded:?}").contains("sess-123"));
+
+        // Clearing the token and disabling remote drops the keys entirely.
+        let cleared = AppSettings {
+            remote_enabled: false,
+            remote_session_token: None,
+            remote_github_login: Some("   ".into()),
+            ..reloaded
+        };
+        let saved = save_app_settings_to(&path, &cleared).unwrap();
+        assert_eq!(saved.remote_github_login, None);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("remoteSessionToken"));
+        assert!(!raw.contains("remoteEnabled"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -6,8 +6,12 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::model::{GitHubPullRequestSummary, InboxFilter, ReviewRequestType, SearchMode};
+use crate::model::{
+    GitHubPullRequestSummary, InboxFilter, RemoteConnectionState, RemoteReviewStatus,
+    ReviewRequestType, SearchMode,
+};
 use crate::state::{ActiveModal, AppState, Screen};
+use crate::view::settings::{remote_connection_pill, remote_review_pill};
 use crate::view::skeleton_bar;
 
 pub fn view(s: &AppState, k: &Kit) -> El {
@@ -326,12 +330,51 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         "GitHub Sign In".to_string()
     };
 
+    let remote_footer_row = row()
+        .key("sidebar-remote-status")
+        .role("button")
+        .label("Remote pre-reviewer status")
+        .w_full()
+        .px(6.0)
+        .py(4.0)
+        .radius(k.radius.sm)
+        .hover(c.hover)
+        .center_y()
+        .justify_between()
+        .gap(6.0)
+        .on_press(|s: &mut AppState| s.screen = Screen::Settings)
+        .child(
+            row()
+                .gap(6.0)
+                .min_w(0.0)
+                .shrink()
+                .center_y()
+                .child(icon(&icons::SERVER, 12.0).color(match &s.remote_connection {
+                    RemoteConnectionState::Connected => c.success.fg,
+                    RemoteConnectionState::Connecting => c.info.fg,
+                    RemoteConnectionState::Error(_) => c.danger.fg,
+                    RemoteConnectionState::Disconnected => c.icon_muted,
+                }))
+                .child(
+                    text(if s.is_remote_configured() {
+                        "Remote server"
+                    } else {
+                        "Pre-reviewer"
+                    })
+                    .font(k.ty.small_medium)
+                    .color(c.text_muted)
+                    .truncate(),
+                ),
+        )
+        .child(remote_connection_pill(s, k));
+
     let footer_bar = col()
         .key("sidebar-footer")
         .w_full()
         .gap(6.0)
         .pt(8.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak)
+        .child(remote_footer_row)
         .child(
             row()
                 .w_full()
@@ -559,6 +602,10 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 let number = pr.number;
                 let selected = s.selected_pr_key.as_deref() == Some(pr_key.as_str());
                 let generating = s.review_generating_key.as_deref() == Some(pr_key.as_str());
+                let remote_status = s
+                    .remote_inbox_item(&pr_key)
+                    .map(|item| item.review_status)
+                    .unwrap_or(RemoteReviewStatus::None);
 
                 let subtitle = format!(
                     "#{} · @{}{}",
@@ -582,7 +629,11 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                         s.select_pull_request(&repo, number, false);
                     });
 
-                if generating {
+                if let Some(pill) = remote_review_pill(k, remote_status) {
+                    r = r.trailing(pill.key(format!("pr-remote-pill-{pr_key}")));
+                }
+
+                if generating || remote_status == RemoteReviewStatus::Reviewing {
                     r = r.status(RowStatus::Busy);
                 } else if pr.review_request_type == ReviewRequestType::Direct && !pr.is_draft {
                     r = r.status(RowStatus::Unread);

@@ -3,6 +3,7 @@ pub mod github;
 pub mod model;
 pub mod policy;
 pub mod process;
+pub mod remote;
 pub mod repo;
 pub mod state;
 pub mod storage;
@@ -206,6 +207,12 @@ mod tests {
                 rt.find(probe).is_some(),
                 "scene `{scene_name}` did not render `{probe}`"
             );
+            match scene_name {
+                "onboarding" => assert!(rt.find("onboarding-remote-card").is_some()),
+                "settings" => assert!(rt.find("remote-server-card").is_some()),
+                "review" => assert!(rt.find("review-followup-card").is_some()),
+                _ => {}
+            }
         }
     }
 }

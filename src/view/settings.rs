@@ -2,13 +2,15 @@ use rune::{col, icon, row, text, El, FileDialogOptions, TextEdit, Tx};
 use rune_kit::shell::Page;
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, Switch, TextInput,
+    SegmentedControl, StateColors, Switch, TextInput,
 };
 use rune_theme_opencode::icons;
 
 use crate::agent::{list_agent_availability, list_available_models_refresh};
 use crate::github::check_auth_status_uncached;
-use crate::model::{CodeAgent, ColorMode, ReviewLanguage, Tone};
+use crate::model::{
+    CodeAgent, ColorMode, RemoteConnectionState, RemoteReviewStatus, ReviewLanguage, Tone,
+};
 use crate::state::{ActiveModal, AppState, BackgroundMsg, Screen};
 use crate::storage::save_app_settings_async;
 use crate::view::{mono_small, scroll_y};
@@ -46,7 +48,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
         .center_y()
         .child(
             text(if dirty {
-                "Unsaved export folder changes"
+                "Unsaved settings changes"
             } else {
                 "All changes saved"
             })
@@ -874,6 +876,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                     .max_w(720.0)
                     .gap(16.0)
                     .child(appearance_card)
+                    .child(remote_card(s, k))
                     .child(agent_card)
                     .child(local_codebase_card)
                     .child(preferences_card)
@@ -920,4 +923,313 @@ fn section_card(k: &Kit, key: &str, title: &str, subtitle: &str, body: El) -> El
                 ),
         )
         .child(body)
+}
+
+fn remote_card(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let enabled = s.settings.remote_enabled;
+    let configured = s.is_remote_configured();
+    let has_session = s.settings.remote_session_token.is_some();
+
+    let toggle_row = row()
+        .w_full()
+        .padding(10.0)
+        .radius(k.radius.sm)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .center_y()
+        .justify_between()
+        .gap(12.0)
+        .child(
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text("Use remote pre-reviewer server")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    text("The server watches your review requests and pre-reviews new commits. Publishing to GitHub always stays local.")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
+        )
+        .child(
+            Switch::new(enabled)
+                .label("Use remote pre-reviewer server")
+                .hide_label()
+                .on_toggle(|s: &mut AppState| s.set_remote_enabled(!s.settings.remote_enabled))
+                .build(k)
+                .key("settings-remote-enabled-switch"),
+        );
+
+    let url_input = TextInput::new(&s.remote_server_url_edit)
+        .label("Remote server URL")
+        .placeholder("https://reviewer.example.com")
+        .leading_icon(&icons::SERVER)
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.remote_server_url_edit)
+        .on_submit(|s: &mut AppState, _| s.trigger_remote_health_check())
+        .build(k)
+        .key("settings-remote-url-input");
+
+    let url_row = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(url_input.grow(1.0).min_w(0.0))
+        .child(
+            Button::new("Test")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::REFRESH)
+                .on_press(|s: &mut AppState| s.trigger_remote_health_check())
+                .build(k)
+                .key("settings-remote-test-btn"),
+        );
+
+    let mut identity = row()
+        .gap(8.0)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .flex_wrap()
+        .child(icon(&icons::SERVER, 16.0).color(c.icon_base))
+        .child(remote_connection_pill(s, k));
+    if let Some(login) = s.settings.remote_github_login.as_deref() {
+        identity = identity.child(
+            Badge::new(format!("@{login}"))
+                .variant(BadgeVariant::Subtle)
+                .build(k)
+                .key("settings-remote-login"),
+        );
+    }
+    if let Some(me) = &s.remote_me {
+        identity = identity.child(
+            text(format!(
+                "{} tracked PRs · {} ready reviews",
+                me.tracked_pr_count, me.ready_review_count
+            ))
+            .font(k.ty.small)
+            .color(c.text_muted)
+            .key("settings-remote-stats"),
+        );
+    } else if let Some(health) = &s.remote_health
+        && !health.version.is_empty()
+    {
+        identity = identity.child(
+            text(format!("Server v{}", health.version))
+                .font(k.ty.small)
+                .color(c.text_muted),
+        );
+    }
+
+    let mut actions = row().gap(6.0).center_y().flex_wrap();
+    if configured {
+        actions = actions.child(
+            Button::new("Sync Now")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .icon(&icons::REFRESH)
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.trigger_remote_sync(tx))
+                .build(k)
+                .key("settings-remote-sync-btn"),
+        );
+    }
+    if s.remote_auth_busy {
+        actions = actions.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .icon(k.glyph.close)
+                .on_press(|s: &mut AppState| s.cancel_remote_auth())
+                .build(k)
+                .key("settings-remote-cancel-auth"),
+        );
+    } else if !configured {
+        actions = actions
+            .child(
+                Button::new("GitHub OAuth")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .icon(&icons::GITHUB)
+                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.trigger_remote_oauth_login(tx))
+                    .build(k)
+                    .key("settings-remote-oauth-btn"),
+            )
+            .child(
+                Button::new("Connect via local gh")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .disabled(!s.auth.authenticated)
+                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                        s.trigger_remote_connect_with_gh(tx)
+                    })
+                    .build(k)
+                    .key("settings-remote-gh-btn"),
+            );
+    }
+    if has_session {
+        actions = actions.child(
+            Button::new("Disconnect")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.disconnect_remote(tx))
+                .build(k)
+                .key("settings-remote-disconnect-btn"),
+        );
+    }
+
+    let status_row = row()
+        .key("settings-remote-status-row")
+        .w_full()
+        .padding(10.0)
+        .radius(k.radius.sm)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .flex_wrap()
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(identity)
+        .child(actions);
+
+    let mut body = col()
+        .w_full()
+        .gap(10.0)
+        .child(toggle_row)
+        .child(url_row)
+        .child(status_row);
+    if let Some(msg) = remote_auth_messages(s, k, "settings-remote") {
+        body = body.child(msg);
+    }
+
+    section_card(
+        k,
+        "remote-server-card",
+        "Remote Pre-Reviewer Server (Coolify)",
+        "Connect a self-hosted reviewer so PRs arrive already reviewed. Leave it off to stay fully local.",
+        body,
+    )
+}
+
+/// Small rounded label tinted with a semantic state colour.
+pub fn tone_pill(k: &Kit, label: impl Into<String>, tone: &StateColors) -> El {
+    let label = label.into();
+    row()
+        .label(label.clone())
+        .h(20.0)
+        .px(7.0)
+        .radius(10.0)
+        .center()
+        .min_w(0.0)
+        .shrink()
+        .fill(tone.bg)
+        .border(0.5, tone.border)
+        .child(
+            text(label)
+                .font(k.ty.small_medium)
+                .color(tone.fg)
+                .truncate()
+                .min_w(0.0),
+        )
+}
+
+/// Remote server state: busy sign-in, connection, or the last health check.
+pub fn remote_connection_pill(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    if s.remote_auth_busy {
+        return tone_pill(k, "Signing in…", &c.info).key("remote-connection-pill");
+    }
+    let pill = match &s.remote_connection {
+        RemoteConnectionState::Connected => tone_pill(k, "Connected", &c.success),
+        RemoteConnectionState::Connecting => tone_pill(k, "Connecting…", &c.info),
+        RemoteConnectionState::Error(_) => tone_pill(k, "Connection error", &c.danger),
+        RemoteConnectionState::Disconnected => match &s.remote_health {
+            Some(h) if h.oauth_configured => tone_pill(k, "OAuth ready", &c.success),
+            Some(_) => tone_pill(k, "Reachable · OAuth off", &c.warning),
+            None if !s.settings.remote_enabled => {
+                Badge::new("Local-only").variant(BadgeVariant::Subtle).build(k)
+            }
+            None => Badge::new("Not checked").variant(BadgeVariant::Subtle).build(k),
+        },
+    };
+    pill.key("remote-connection-pill")
+}
+
+/// Pre-review status of one PR on the remote server; `None` renders nothing.
+pub fn remote_review_pill(k: &Kit, status: RemoteReviewStatus) -> Option<El> {
+    let c = &k.c;
+    let (label, tone) = match status {
+        RemoteReviewStatus::Ready => ("AI Ready", &c.success),
+        RemoteReviewStatus::Reviewing => ("Reviewing", &c.info),
+        RemoteReviewStatus::Queued => ("Queued", &c.info),
+        RemoteReviewStatus::Stale => ("Stale", &c.warning),
+        RemoteReviewStatus::Failed => ("Failed", &c.danger),
+        RemoteReviewStatus::None => return None,
+    };
+    Some(tone_pill(k, label, tone))
+}
+
+/// Status / error boxes for the remote sign-in flow.
+pub fn remote_auth_messages(s: &AppState, k: &Kit, key_prefix: &str) -> Option<El> {
+    let c = &k.c;
+    let mut out = col().w_full().gap(6.0);
+    let mut any = false;
+    if let Some(status) = &s.remote_auth_status {
+        any = true;
+        out = out.child(
+            row()
+                .key(format!("{key_prefix}-auth-status"))
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .fill(c.info.bg)
+                .border(1.0, c.info.border)
+                .center_y()
+                .child(icon(&icons::INFO, 14.0).color(c.info.fg))
+                .child(
+                    text(status.clone())
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+    let conn_err = match &s.remote_connection {
+        RemoteConnectionState::Error(e) => Some(e.as_str()),
+        _ => None,
+    };
+    if let Some(err) = s.remote_auth_error.as_deref().or(conn_err) {
+        any = true;
+        out = out.child(
+            row()
+                .key(format!("{key_prefix}-auth-error"))
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .radius(k.radius.sm)
+                .fill(c.danger.bg)
+                .border(1.0, c.danger.border)
+                .center_y()
+                .child(icon(&icons::WARNING, 14.0).color(c.danger.fg))
+                .child(
+                    text(err.to_string())
+                        .font(k.ty.small)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+    any.then_some(out)
 }

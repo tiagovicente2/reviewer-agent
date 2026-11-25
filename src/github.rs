@@ -301,6 +301,35 @@ pub fn fetch_github_asset_bytes(url: &str) -> Result<Vec<u8>, String> {
     Err(format!("Failed to download GitHub asset `{url}`."))
 }
 
+/// Reads the local GitHub CLI token (`gh auth token --hostname github.com`) so it
+/// can be exchanged for a remote server session. The token is never logged and
+/// is not included in any error message.
+pub fn get_local_gh_token() -> Result<String, String> {
+    if !command_exists("gh") {
+        return Err(
+            "GitHub CLI (`gh`) is not installed or not in PATH. Install it from https://cli.github.com/."
+                .to_string(),
+        );
+    }
+    let res = run_command(
+        "gh",
+        &["auth", "token", "--hostname", "github.com"],
+        None,
+        GH_ENV,
+        Duration::from_secs(15),
+    )?;
+    let token = res.stdout.trim();
+    if res.is_success() && !token.is_empty() && !token.contains(char::is_whitespace) {
+        return Ok(token.to_string());
+    }
+    let stderr = res.stderr.trim();
+    if stderr.is_empty() {
+        Err("GitHub CLI is not authenticated. Run `gh auth login` first.".to_string())
+    } else {
+        Err(format!("Failed to read GitHub CLI token: {stderr}"))
+    }
+}
+
 pub fn check_auth_status() -> GitHubAuthState {
     {
         let guard = auth_cache().lock().unwrap_or_else(|e| e.into_inner());

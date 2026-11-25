@@ -14,10 +14,11 @@ use rune_kit::{FileNode, FileTree, TreeModel};
 use crate::agent::{
     cached_models_if_fresh, default_model_for_agent, generate_review_streaming_cancellable,
     list_agent_availability, list_available_models, list_available_models_preview,
+    run_local_followup_with_fork_cancellable, LocalFollowUpEvent,
 };
 use crate::github::{
     check_auth_status, extract_markdown_image_urls, fetch_github_asset_bytes,
-    get_pull_request_details_cancellable, get_pull_request_diff_with_fallback_cancellable,
+    get_local_gh_token, get_pull_request_details_cancellable, get_pull_request_diff_with_fallback_cancellable,
     list_review_requests, publish_finding, publish_inline_comment, rewrite_github_asset_urls,
     search_pull_requests, start_github_login_streaming, submit_review, SubmitReviewOutcome,
 };
@@ -29,10 +30,18 @@ use crate::model::{
     ReviewContextMode, ReviewFinding, ReviewFindingPublication, ReviewRequestType, ReviewSeverity,
     ReviewSubmitEvent, SearchMode, Tone, TranscriptEntry, TranscriptKind, VerdictRecommendation,
 };
+use crate::model::{
+    FollowUpMessage, FollowUpMode, FollowUpOrigin, FollowUpRole, FollowUpTarget,
+    RemoteConnectionState, RemoteHealthResponse, RemoteInboxItem, RemoteMeResponse,
+    RemoteOAuthPollStatus, RemotePrBundle, RemoteReviewStatus, RemoteServerEvent,
+    RemoteTokenLoginResponse,
+};
 use crate::policy::reconcile_published_findings;
+use crate::remote::{normalize_base_url, RemoteClient, RemoteError, RemoteStreamStatus};
 use crate::storage::{
     clear_all_caches, export_review_to_file, load_app_settings, load_cache_stats,
-    now_iso_timestamp, save_app_settings, save_app_settings_async, PullRequestCache, ReviewStore,
+    normalize_remote_server_url, now_iso_timestamp, save_app_settings, save_app_settings_async,
+    PullRequestCache, ReviewStore,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -223,6 +232,66 @@ pub enum BackgroundMsg {
     },
     ReviewExported(Result<PathBuf, String>),
     CacheCleared(Result<CacheStats, String>),
+
+    // Remote reviewer server
+    RemoteHealthChecked {
+        base_url: String,
+        result: Result<RemoteHealthResponse, String>,
+    },
+    RemoteOAuthStarted {
+        attempt: u64,
+        authorize_url: String,
+    },
+    RemoteAuthCompleted {
+        attempt: u64,
+        base_url: String,
+        result: Result<RemoteTokenLoginResponse, String>,
+    },
+    RemoteMeLoaded(Result<RemoteMeResponse, RemoteError>),
+    RemoteSseStatus {
+        generation: u64,
+        status: RemoteStreamStatus,
+    },
+    RemoteSseEvent {
+        generation: u64,
+        event: RemoteServerEvent,
+    },
+    RemoteInboxLoaded {
+        quiet: bool,
+        result: Result<Vec<RemoteInboxItem>, RemoteError>,
+    },
+    RemotePrBundleLoaded {
+        repo: String,
+        number: u64,
+        result: Result<RemotePrBundle, RemoteError>,
+    },
+    RemoteActionDone {
+        action: RemoteAction,
+        result: Result<String, RemoteError>,
+    },
+    FollowUpAccepted {
+        key: String,
+        pending_id: String,
+        text: String,
+        mode: FollowUpMode,
+        result: Result<crate::model::RemoteFollowUpResponse, RemoteError>,
+    },
+    LocalFollowUpProgress {
+        run: u64,
+        key: String,
+        event: LocalFollowUpEvent,
+    },
+    LocalFollowUpFinished {
+        run: u64,
+        key: String,
+        result: Result<String, String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteAction {
+    Sync,
+    ReReview { key: String },
 }
 
 pub struct AppState {
@@ -315,6 +384,36 @@ pub struct AppState {
     pub error_log: Vec<ErrorLogEntry>,
     pub next_error_id: u64,
 
+    // Remote reviewer server (opt-in; local gh mode is the fallback)
+    pub remote_server_url_edit: TextEdit,
+    pub remote_connection: RemoteConnectionState,
+    pub remote_me: Option<RemoteMeResponse>,
+    pub remote_health: Option<RemoteHealthResponse>,
+    pub remote_auth_busy: bool,
+    pub remote_auth_status: Option<String>,
+    pub remote_auth_error: Option<String>,
+    pub remote_oauth_cancel: Option<Arc<AtomicBool>>,
+    pub remote_auth_attempt: u64,
+    pub remote_sse_stop: Option<Arc<AtomicBool>>,
+    pub remote_sse_generation: u64,
+    pub remote_sse_had_connection: bool,
+    pub remote_inbox_by_key: HashMap<String, RemoteInboxItem>,
+    pub active_pr_remote_status: RemoteReviewStatus,
+    pub active_pr_has_remote_session: bool,
+    pub active_pr_remote_review_error: Option<String>,
+
+    // Follow-up conversation (remote session or local fork)
+    pub active_follow_ups: Vec<FollowUpMessage>,
+    pub follow_up_target: FollowUpTarget,
+    pub follow_up_edit: TextEdit,
+    pub follow_up_sending: bool,
+    pub follow_up_streaming_id: Option<String>,
+    pub follow_up_streaming_text: String,
+    pub follow_up_status: Option<String>,
+    pub follow_up_cancel_flag: Option<Arc<AtomicBool>>,
+    pub follow_up_local_run: Option<u64>,
+    pub follow_up_seq: u64,
+
     // Background communication
     pub bg_tx: Sender<BackgroundMsg>,
     pub bg_rx: Receiver<BackgroundMsg>,
@@ -342,6 +441,8 @@ impl Default for AppState {
         let settings_model_edit =
             TextEdit::new(settings.model.clone().unwrap_or_default());
         let selected_instruction_id = settings.custom_instructions.first().map(|i| i.id.clone());
+        let remote_server_url_edit =
+            TextEdit::new(settings.remote_server_url.clone().unwrap_or_default());
 
         Self {
             screen,
@@ -429,6 +530,34 @@ impl Default for AppState {
             cache_stats: CacheStats::default(),
             error_log: Vec::new(),
             next_error_id: 1,
+
+            remote_server_url_edit,
+            remote_connection: RemoteConnectionState::Disconnected,
+            remote_me: None,
+            remote_health: None,
+            remote_auth_busy: false,
+            remote_auth_status: None,
+            remote_auth_error: None,
+            remote_oauth_cancel: None,
+            remote_auth_attempt: 0,
+            remote_sse_stop: None,
+            remote_sse_generation: 0,
+            remote_sse_had_connection: false,
+            remote_inbox_by_key: HashMap::new(),
+            active_pr_remote_status: RemoteReviewStatus::None,
+            active_pr_has_remote_session: false,
+            active_pr_remote_review_error: None,
+
+            active_follow_ups: Vec::new(),
+            follow_up_target: FollowUpTarget::RemoteSession,
+            follow_up_edit: TextEdit::new(""),
+            follow_up_sending: false,
+            follow_up_streaming_id: None,
+            follow_up_streaming_text: String::new(),
+            follow_up_status: None,
+            follow_up_cancel_flag: None,
+            follow_up_local_run: None,
+            follow_up_seq: 0,
 
             bg_tx,
             bg_rx,
@@ -675,20 +804,47 @@ impl AppState {
             }
         });
 
-        // 4. Fetch PR review inbox directly without waiting for auth/models CLI checks
-        self.spawn_bg(|tx, waker| {
-            let res = list_review_requests();
-            let _ = tx.send(BackgroundMsg::InboxLoaded(res));
-            if let Some(w) = waker {
-                w();
-            }
-        });
+        // 4. Connect the remote event stream (when configured) and fetch the PR
+        //    review inbox without waiting for auth/models CLI checks. Remote
+        //    failures fall back to the local `gh` inbox.
+        self.start_remote_sse();
+        self.spawn_inbox_fetch(false);
     }
 
     pub fn refresh_inbox(&mut self) {
         self.inbox_loading = true;
         self.inbox_error = None;
         self.search_results = None;
+        self.spawn_inbox_fetch(false);
+    }
+
+    /// Fetches the inbox from the remote server when configured, otherwise (or
+    /// on remote failure when not `quiet`) from the local GitHub CLI.
+    fn spawn_inbox_fetch(&mut self, quiet: bool) {
+        if self.is_headless_scene {
+            return;
+        }
+        if let Some(client) = self.remote_client() {
+            self.spawn_bg(move |tx, waker| {
+                let result = client.fetch_inbox();
+                let failed = result.is_err();
+                let _ = tx.send(BackgroundMsg::RemoteInboxLoaded { quiet, result });
+                if let Some(w) = &waker {
+                    w();
+                }
+                if failed && !quiet {
+                    let res = list_review_requests();
+                    let _ = tx.send(BackgroundMsg::InboxLoaded(res));
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                }
+            });
+            return;
+        }
+        if quiet {
+            return;
+        }
         self.spawn_bg(|tx, waker| {
             let res = list_review_requests();
             let _ = tx.send(BackgroundMsg::InboxLoaded(res));
@@ -721,7 +877,11 @@ impl AppState {
         }
 
         let key = format!("{repo}#{number}");
+        if self.selected_pr_key.as_deref() != Some(key.as_str()) {
+            self.reset_active_remote_state();
+        }
         self.selected_pr_key = Some(key.clone());
+        self.spawn_remote_pr_bundle(repo, number);
         self.selected_pr_summary = self
             .search_results
             .as_deref()
@@ -1212,37 +1372,7 @@ impl AppState {
                     changed = true;
                     match res {
                         Ok(list) => {
-                            self.inbox_error = None;
-                            self.inbox_prs = list;
-                            if let Some(repo) = &self.selected_repo_filter
-                                && !self.inbox_prs.iter().any(|p| &p.repo == repo)
-                            {
-                                self.selected_repo_filter = None;
-                            }
-                            if let Some(author) = &self.selected_author_filter
-                                && !self
-                                    .inbox_prs
-                                    .iter()
-                                    .any(|p| p.author.eq_ignore_ascii_case(author))
-                            {
-                                self.selected_author_filter = None;
-                            }
-                            if let Some(rev) = &self.selected_reviewer_filter
-                                && !self.inbox_prs.iter().any(|p| {
-                                    p.requested_reviewers
-                                        .iter()
-                                        .any(|r| r.eq_ignore_ascii_case(rev))
-                                })
-                            {
-                                self.selected_reviewer_filter = None;
-                            }
-                            if self.selected_pr_key.is_none()
-                                && self.active_pr.is_none()
-                                && !self.inbox_prs.is_empty()
-                            {
-                                let first = self.inbox_prs[0].clone();
-                                self.select_pull_request(&first.repo, first.number, false);
-                            }
+                            self.apply_inbox_list(list);
                         }
                         Err(err) => {
                             self.inbox_error = Some(err.clone());
@@ -1296,8 +1426,19 @@ impl AppState {
                                     && details.diff.is_empty()
                                     && details.changed_files_count != 0;
                             }
+                            let saved_review = self.prefer_current_review(&details, saved_review);
                             self.apply_loaded_pr(details, saved_review);
                             self.cache_stats = load_cache_stats();
+                        }
+                        Err(err) if self
+                            .active_pr
+                            .as_ref()
+                            .is_some_and(|p| p.pr_key() == key) =>
+                        {
+                            // Details already shown (cached or from the remote
+                            // server); keep them and only record the gh failure.
+                            self.diff_loading = false;
+                            self.log_error(format!("Load {key}"), &err);
                         }
                         Err(err) => {
                             self.diff_loading = false;
@@ -1631,6 +1772,9 @@ impl AppState {
                         }
                     }
                 }
+                remote_msg => {
+                    changed |= self.handle_remote_msg(remote_msg, tx);
+                }
             }
         }
         changed
@@ -1898,7 +2042,8 @@ impl AppState {
             .as_deref()
             .unwrap_or("")
             .trim();
-        edited != saved
+        let remote_edited = normalize_remote_server_url(Some(&self.remote_server_url_edit.text));
+        edited != saved || remote_edited != self.settings.remote_server_url
     }
 
     pub fn discard_settings_edits(&mut self) {
@@ -1908,6 +2053,8 @@ impl AppState {
             .clone()
             .unwrap_or_default();
         self.settings_export_dir_edit = TextEdit::new(saved);
+        self.remote_server_url_edit =
+            TextEdit::new(self.settings.remote_server_url.clone().unwrap_or_default());
     }
 
     pub fn rebuild_file_tree(&mut self) {
@@ -2169,6 +2316,27 @@ impl AppState {
     }
 
     pub fn persist_settings(&mut self, tx: &mut Tx) {
+        let remote_url = match self.remote_server_url_edit.text.trim() {
+            "" => None,
+            raw => match normalize_base_url(raw) {
+                Ok(url) => Some(url),
+                Err(err) => {
+                    self.push_toast(Tone::Error, "Invalid remote server URL", Some(err), tx);
+                    return;
+                }
+            },
+        };
+        if remote_url != self.settings.remote_server_url {
+            // A session token is only valid for the server that issued it.
+            self.cancel_remote_auth();
+            self.remote_health = None;
+            self.stop_remote_sse();
+            self.clear_remote_session_state();
+            self.settings.remote_session_token = None;
+            self.settings.remote_github_login = None;
+            self.settings.remote_server_url = remote_url;
+        }
+
         let exp = self.settings_export_dir_edit.text.trim().to_string();
         self.settings.review_export_directory = if exp.is_empty() { None } else { Some(exp) };
 
@@ -2184,6 +2352,9 @@ impl AppState {
                 self.settings = saved;
                 self.discard_settings_edits();
                 self.sync_selected_instruction();
+                if self.is_remote_configured() && self.remote_sse_stop.is_none() {
+                    self.start_remote_sse();
+                }
                 self.push_toast(Tone::Success, "Settings saved", None, tx);
             }
             Err(err) => {
@@ -2667,6 +2838,7 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
         ];
 
         self.apply_loaded_pr(details, Some(review));
+        self.seed_demo_remote_state();
 
         self.screen = Screen::Workspace;
         self.active_tab = WorkspaceTab::Changes;
@@ -2707,6 +2879,7 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
             "review" => {
                 self.active_tab = WorkspaceTab::Review;
                 self.inspector_tab = InspectorTab::Findings;
+                self.seed_demo_follow_ups();
             }
             "modal" => {
                 if let Some(pr) = &mut self.active_pr {
@@ -2747,6 +2920,12 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
             "onboarding" => {
                 self.screen = Screen::Onboarding;
                 self.onboarding_step = 0;
+                // First run: server reachable (OAuth ready) but not signed in yet.
+                self.settings.remote_session_token = None;
+                self.settings.remote_github_login = None;
+                self.remote_connection = RemoteConnectionState::Disconnected;
+                self.remote_me = None;
+                self.remote_inbox_by_key.clear();
             }
             "toasts" => {
                 self.seed_demo_toast_stack(false);
@@ -2756,6 +2935,109 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
             }
             _ => {}
         }
+    }
+
+    /// Connected Coolify reviewer server with a pre-review status on every demo PR.
+    fn seed_demo_remote_state(&mut self) {
+        let url = "https://reviewer.coolify.internal";
+        self.settings.remote_enabled = true;
+        self.settings.remote_server_url = Some(url.into());
+        self.settings.remote_session_token = Some("demo-session-token".into());
+        self.settings.remote_github_login = Some("tiago".into());
+        self.remote_server_url_edit = TextEdit::new(url);
+        self.remote_connection = RemoteConnectionState::Connected;
+        self.remote_health = Some(RemoteHealthResponse {
+            status: "ok".into(),
+            version: "0.4.2".into(),
+            watcher_active: true,
+            authenticated_user: Some("tiago".into()),
+            oauth_configured: true,
+        });
+        self.remote_me = Some(RemoteMeResponse {
+            github_login: "tiago".into(),
+            watcher_active: true,
+            poll_interval_secs: 60,
+            tracked_pr_count: 4,
+            ready_review_count: 1,
+        });
+        self.remote_auth_busy = false;
+        self.remote_auth_status = None;
+        self.remote_auth_error = None;
+
+        let statuses = [
+            (RemoteReviewStatus::Ready, 3, 1, true),
+            (RemoteReviewStatus::Reviewing, 0, 0, true),
+            (RemoteReviewStatus::Queued, 0, 0, false),
+            (RemoteReviewStatus::Stale, 2, 0, true),
+        ];
+        self.remote_inbox_by_key = self
+            .inbox_prs
+            .iter()
+            .zip(statuses)
+            .map(|(pr, (status, findings, high, has_session))| {
+                let item = RemoteInboxItem {
+                    summary: pr.clone(),
+                    head_sha: "9f81d0e44c21a8b".into(),
+                    review_status: status,
+                    last_reviewed_sha: (status == RemoteReviewStatus::Ready
+                        || status == RemoteReviewStatus::Stale)
+                        .then(|| "9f81d0e44c21a8b".into()),
+                    finding_count: findings,
+                    high_or_critical_count: high,
+                    verdict_recommendation: (status == RemoteReviewStatus::Ready)
+                        .then_some(VerdictRecommendation::RequestChanges),
+                    has_session,
+                    review_error: None,
+                    updated_at: Some("2026-03-01T14:25:00Z".into()),
+                };
+                (normalized_pr_key(&item.key()), item)
+            })
+            .collect();
+
+        self.active_pr_remote_status = RemoteReviewStatus::Ready;
+        self.active_pr_has_remote_session = true;
+        self.active_pr_remote_review_error = None;
+    }
+
+    /// A short follow-up thread mixing the remote Pi session and a local fork.
+    fn seed_demo_follow_ups(&mut self) {
+        self.follow_up_target = FollowUpTarget::LocalFork;
+        self.active_follow_ups = vec![
+            FollowUpMessage {
+                id: "fu-1".into(),
+                role: FollowUpRole::User,
+                origin: FollowUpOrigin::Remote,
+                text: "Is the `drain(..)` bug reachable from the split diff view, or only when clearing annotations programmatically?".into(),
+                created_at: "14:31".into(),
+            },
+            FollowUpMessage {
+                id: "fu-2".into(),
+                role: FollowUpRole::Assistant,
+                origin: FollowUpOrigin::Remote,
+                text: "It is reachable from the UI: `DiffView` calls `clear_annotations_for_file` when a file's last inline comment is resolved, so the virtual rows keep the stale annotation height until the next full rebuild.".into(),
+                created_at: "14:32".into(),
+            },
+            FollowUpMessage {
+                id: "fu-3".into(),
+                role: FollowUpRole::User,
+                origin: FollowUpOrigin::Local,
+                text: "Check my local branch: does `tests/diff_state.rs` already cover clearing the last annotation?".into(),
+                created_at: "14:36".into(),
+            },
+            FollowUpMessage {
+                id: "fu-4".into(),
+                role: FollowUpRole::Assistant,
+                origin: FollowUpOrigin::Local,
+                text: "No. `tests/diff_state.rs` only covers replacing annotations. A test that adds one annotation, clears its file, and asserts `rows().len()` shrinks would catch this.".into(),
+                created_at: "14:37".into(),
+            },
+        ];
+        self.follow_up_edit =
+            TextEdit::new("Draft that test so I can paste it into the review comment.");
+        self.follow_up_sending = false;
+        self.follow_up_streaming_id = None;
+        self.follow_up_streaming_text.clear();
+        self.follow_up_status = None;
     }
 
     fn seed_demo_toast_stack(&mut self, expanded: bool) {
@@ -2784,6 +3066,1204 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
         if expanded {
             self.set_toast_hover(true, &mut tx);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remote reviewer server integration
+// ---------------------------------------------------------------------------
+
+const MAX_TRANSCRIPT_ENTRIES: usize = 500;
+const OAUTH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const OAUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+fn wake(waker: &Option<Waker>) {
+    if let Some(w) = waker {
+        w();
+    }
+}
+
+/// Case-insensitive PR key comparison (`owner/repo#123` vs `Owner/Repo#123`).
+fn pr_key_eq(a: Option<&str>, b: Option<&str>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x.eq_ignore_ascii_case(y))
+}
+
+fn normalized_pr_key(key: &str) -> String {
+    key.to_ascii_lowercase()
+}
+
+/// Splits `owner/repo#123` into its repo and number.
+pub fn split_pr_key(key: &str) -> Option<(String, u64)> {
+    let (repo, num) = key.rsplit_once('#')?;
+    let number = num.parse::<u64>().ok()?;
+    (!repo.is_empty() && number > 0).then(|| (repo.to_string(), number))
+}
+
+/// Picks between a locally stored review and the server's review for the same
+/// PR. The newer `generatedAt` wins (local wins ties, preserving user edits).
+/// When the remote review is adopted, publication state already recorded
+/// locally is carried over by finding id. Returns `(review, adopted_remote)`.
+pub fn merge_remote_review(
+    local: Option<GeneratedReview>,
+    remote: Option<GeneratedReview>,
+) -> (Option<GeneratedReview>, bool) {
+    match (local, remote) {
+        (local, None) => (local, false),
+        (None, Some(remote)) => (Some(remote), true),
+        (Some(local), Some(mut remote)) => {
+            if local.generated_at >= remote.generated_at {
+                return (Some(local), false);
+            }
+            for finding in &mut remote.findings {
+                if finding.publication.is_none()
+                    && let Some(prev) = local.findings.iter().find(|f| f.id == finding.id)
+                    && prev.publication.is_some()
+                {
+                    finding.publication = prev.publication.clone();
+                }
+            }
+            (Some(remote), true)
+        }
+    }
+}
+
+impl AppState {
+    /// Case-insensitive lookup for a PR's remote inbox item.
+    pub fn remote_inbox_item(&self, pr_key: &str) -> Option<&RemoteInboxItem> {
+        self.remote_inbox_by_key.get(&normalized_pr_key(pr_key))
+    }
+
+    /// True when the remote server is enabled and signed in.
+    pub fn is_remote_configured(&self) -> bool {
+        self.settings.remote_enabled
+            && self
+                .settings
+                .remote_server_url
+                .as_deref()
+                .is_some_and(|u| !u.trim().is_empty())
+            && self
+                .settings
+                .remote_session_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+    }
+
+    /// Authenticated client for background work, or `None` in local-only mode.
+    fn remote_client(&self) -> Option<RemoteClient> {
+        if self.is_headless_scene || !self.is_remote_configured() {
+            return None;
+        }
+        RemoteClient::new(
+            self.settings.remote_server_url.as_deref()?,
+            self.settings.remote_session_token.as_deref(),
+        )
+        .ok()
+    }
+
+    /// Server URL typed in settings (falls back to the saved one), validated.
+    fn remote_url_candidate(&self) -> Result<String, String> {
+        let typed = self.remote_server_url_edit.text.trim();
+        let raw = if typed.is_empty() {
+            self.settings.remote_server_url.as_deref().unwrap_or("")
+        } else {
+            typed
+        };
+        normalize_base_url(raw)
+    }
+
+    fn apply_inbox_list(&mut self, list: Vec<GitHubPullRequestSummary>) {
+        self.inbox_error = None;
+        self.inbox_prs = list;
+        if let Some(repo) = &self.selected_repo_filter
+            && !self.inbox_prs.iter().any(|p| &p.repo == repo)
+        {
+            self.selected_repo_filter = None;
+        }
+        if let Some(author) = &self.selected_author_filter
+            && !self
+                .inbox_prs
+                .iter()
+                .any(|p| p.author.eq_ignore_ascii_case(author))
+        {
+            self.selected_author_filter = None;
+        }
+        if let Some(rev) = &self.selected_reviewer_filter
+            && !self.inbox_prs.iter().any(|p| {
+                p.requested_reviewers
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(rev))
+            })
+        {
+            self.selected_reviewer_filter = None;
+        }
+        if self.selected_pr_key.is_none() && self.active_pr.is_none() && !self.inbox_prs.is_empty() {
+            let first = self.inbox_prs[0].clone();
+            self.select_pull_request(&first.repo, first.number, false);
+        }
+    }
+
+    /// When refreshed details arrive for the PR already on screen, keep the
+    /// review currently shown if it is newer than the stored one (e.g. adopted
+    /// from the server while `gh` was still loading).
+    fn prefer_current_review(
+        &self,
+        details: &GitHubPullRequestDetails,
+        incoming: Option<GeneratedReview>,
+    ) -> Option<GeneratedReview> {
+        let same_pr = self
+            .active_pr
+            .as_ref()
+            .is_some_and(|p| p.pr_key() == details.pr_key());
+        let current = self.active_review.clone().filter(|_| same_pr);
+        let chosen = match (current, incoming) {
+            (Some(cur), Some(inc)) if cur.generated_at > inc.generated_at => Some(cur),
+            (Some(cur), None) => Some(cur),
+            (_, inc) => inc,
+        };
+        chosen.map(|mut r| {
+            r.findings = reconcile_published_findings(&r.findings, &details.review_threads);
+            r
+        })
+    }
+
+    fn reset_active_remote_state(&mut self) {
+        self.active_pr_remote_status = RemoteReviewStatus::None;
+        self.active_pr_has_remote_session = false;
+        self.active_pr_remote_review_error = None;
+        self.active_follow_ups.clear();
+        if let Some(flag) = self.follow_up_cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.follow_up_local_run = None;
+        self.follow_up_sending = false;
+        self.follow_up_streaming_id = None;
+        self.follow_up_streaming_text.clear();
+        self.follow_up_status = None;
+    }
+
+    /// Drops everything derived from the current remote session.
+    fn clear_remote_session_state(&mut self) {
+        self.remote_me = None;
+        self.remote_inbox_by_key.clear();
+        self.reset_active_remote_state();
+    }
+
+    fn save_settings_quietly(&mut self, context: &str) {
+        if self.is_headless_scene {
+            return;
+        }
+        match save_app_settings(&self.settings) {
+            Ok(saved) => self.settings = saved,
+            Err(err) => self.log_error(context, err),
+        }
+    }
+
+    // -- Event stream -------------------------------------------------------
+
+    /// (Re)connects the SSE stream when the remote server is configured.
+    pub fn start_remote_sse(&mut self) {
+        self.stop_remote_sse();
+        let Some(client) = self.remote_client() else {
+            return;
+        };
+        self.remote_sse_generation += 1;
+        let generation = self.remote_sse_generation;
+        let stop = Arc::new(AtomicBool::new(false));
+        self.remote_sse_stop = Some(stop.clone());
+        self.remote_sse_had_connection = false;
+        self.remote_connection = RemoteConnectionState::Connecting;
+
+        self.spawn_bg(move |tx, waker| {
+            let status_tx = tx.clone();
+            let status_waker = waker.clone();
+            client.stream_events(
+                &stop,
+                |status| {
+                    let _ = status_tx.send(BackgroundMsg::RemoteSseStatus { generation, status });
+                    wake(&status_waker);
+                },
+                |event| {
+                    let _ = tx.send(BackgroundMsg::RemoteSseEvent { generation, event });
+                    wake(&waker);
+                },
+            );
+        });
+        self.spawn_remote_me();
+    }
+
+    pub fn stop_remote_sse(&mut self) {
+        if let Some(stop) = self.remote_sse_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        self.remote_sse_generation += 1;
+        self.remote_connection = RemoteConnectionState::Disconnected;
+    }
+
+    fn spawn_remote_me(&mut self) {
+        let Some(client) = self.remote_client() else {
+            return;
+        };
+        self.spawn_bg(move |tx, waker| {
+            let _ = tx.send(BackgroundMsg::RemoteMeLoaded(client.fetch_me()));
+            wake(&waker);
+        });
+    }
+
+    fn spawn_remote_pr_bundle(&mut self, repo: &str, number: u64) {
+        let Some(client) = self.remote_client() else {
+            return;
+        };
+        let repo = repo.to_string();
+        self.spawn_bg(move |tx, waker| {
+            let result = client.fetch_pr_bundle(&repo, number);
+            let _ = tx.send(BackgroundMsg::RemotePrBundleLoaded { repo, number, result });
+            wake(&waker);
+        });
+    }
+
+    // -- Auth ---------------------------------------------------------------
+
+    /// `GET /health` against the URL typed in settings (or the saved one).
+    pub fn trigger_remote_health_check(&mut self) {
+        if self.is_headless_scene {
+            return;
+        }
+        let base_url = match self.remote_url_candidate() {
+            Ok(url) => url,
+            Err(err) => {
+                self.remote_health = None;
+                self.remote_auth_error = Some(err);
+                return;
+            }
+        };
+        let client = match RemoteClient::new(&base_url, None) {
+            Ok(c) => c,
+            Err(err) => {
+                self.remote_auth_error = Some(err.to_string());
+                return;
+            }
+        };
+        self.remote_auth_error = None;
+        self.spawn_bg(move |tx, waker| {
+            let result = client.check_health().map_err(String::from);
+            let _ = tx.send(BackgroundMsg::RemoteHealthChecked { base_url, result });
+            wake(&waker);
+        });
+    }
+
+    fn begin_remote_auth(&mut self, status: &str, tx: &mut Tx) -> Option<(u64, String, RemoteClient)> {
+        if self.remote_auth_busy || self.is_headless_scene {
+            return None;
+        }
+        let base_url = match self.remote_url_candidate() {
+            Ok(url) => url,
+            Err(err) => {
+                self.remote_auth_error = Some(err.clone());
+                self.push_toast(Tone::Error, "Invalid remote server URL", Some(err), tx);
+                return None;
+            }
+        };
+        let client = match RemoteClient::new(&base_url, None) {
+            Ok(c) => c,
+            Err(err) => {
+                self.remote_auth_error = Some(err.to_string());
+                return None;
+            }
+        };
+        self.remote_auth_attempt += 1;
+        self.remote_auth_busy = true;
+        self.remote_auth_error = None;
+        self.remote_auth_status = Some(status.to_string());
+        Some((self.remote_auth_attempt, base_url, client))
+    }
+
+    /// Browser GitHub OAuth: opens `authorizeUrl` and polls until the server
+    /// reports complete / error, or the user cancels (`cancel_remote_auth`).
+    pub fn trigger_remote_oauth_login(&mut self, tx: &mut Tx) {
+        let Some((attempt, base_url, client)) = self.begin_remote_auth("Starting GitHub sign-in…", tx)
+        else {
+            return;
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.remote_oauth_cancel = Some(cancel.clone());
+
+        self.spawn_bg(move |tx, waker| {
+            let finish = |result: Result<RemoteTokenLoginResponse, String>| {
+                let _ = tx.send(BackgroundMsg::RemoteAuthCompleted {
+                    attempt,
+                    base_url: base_url.clone(),
+                    result,
+                });
+                wake(&waker);
+            };
+            let init = match client.init_oauth_login() {
+                Ok(init) => init,
+                Err(err) => return finish(Err(err.to_string())),
+            };
+            let (Some(login_id), Some(authorize_url), true) =
+                (init.login_id, init.authorize_url, init.oauth_configured)
+            else {
+                return finish(Err(
+                    "GitHub OAuth is not configured on this server. Use \"Connect with GitHub CLI\" instead."
+                        .to_string(),
+                ));
+            };
+            let _ = tx.send(BackgroundMsg::RemoteOAuthStarted { attempt, authorize_url });
+            wake(&waker);
+
+            let started = std::time::Instant::now();
+            let mut transient_failures = 0u32;
+            loop {
+                let wait_until = std::time::Instant::now() + OAUTH_POLL_INTERVAL;
+                while std::time::Instant::now() < wait_until {
+                    if cancel.load(Ordering::Relaxed) {
+                        return finish(Err("Sign-in cancelled.".to_string()));
+                    }
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if started.elapsed() > OAUTH_TIMEOUT {
+                    return finish(Err("Timed out waiting for GitHub sign-in.".to_string()));
+                }
+                match client.poll_oauth_login(&login_id) {
+                    Ok(poll) => {
+                        transient_failures = 0;
+                        match poll.status {
+                            RemoteOAuthPollStatus::Pending => {}
+                            RemoteOAuthPollStatus::Complete => {
+                                return finish(match (poll.session_token, poll.github_login) {
+                                    (Some(session_token), Some(github_login))
+                                        if !session_token.trim().is_empty() =>
+                                    {
+                                        Ok(RemoteTokenLoginResponse {
+                                            session_token,
+                                            github_login,
+                                        })
+                                    }
+                                    _ => Err("Server completed sign-in without a session.".to_string()),
+                                });
+                            }
+                            RemoteOAuthPollStatus::Error => {
+                                return finish(Err(poll
+                                    .error
+                                    .unwrap_or_else(|| "GitHub sign-in failed.".to_string())));
+                            }
+                        }
+                    }
+                    Err(RemoteError::Transport(_)) if transient_failures < 5 => {
+                        transient_failures += 1;
+                    }
+                    Err(err) => return finish(Err(err.to_string())),
+                }
+            }
+        });
+    }
+
+    /// Exchanges the local `gh auth token` for a server session
+    /// (`POST /api/v1/auth/github-token`).
+    pub fn trigger_remote_connect_with_gh(&mut self, tx: &mut Tx) {
+        let Some((attempt, base_url, client)) =
+            self.begin_remote_auth("Connecting with GitHub CLI token…", tx)
+        else {
+            return;
+        };
+        self.spawn_bg(move |tx, waker| {
+            let result = get_local_gh_token()
+                .and_then(|token| client.connect_with_gh_token(&token).map_err(String::from));
+            let _ = tx.send(BackgroundMsg::RemoteAuthCompleted {
+                attempt,
+                base_url,
+                result,
+            });
+            wake(&waker);
+        });
+    }
+
+    /// Cancels a pending browser sign-in.
+    pub fn cancel_remote_auth(&mut self) {
+        if let Some(flag) = self.remote_oauth_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if self.remote_auth_busy {
+            self.remote_auth_attempt += 1;
+            self.remote_auth_busy = false;
+            self.remote_auth_status = None;
+        }
+    }
+
+    fn apply_remote_session(&mut self, base_url: String, login: RemoteTokenLoginResponse, tx: &mut Tx) {
+        self.settings.remote_enabled = true;
+        self.settings.remote_server_url = Some(base_url.clone());
+        self.settings.remote_session_token = Some(login.session_token);
+        self.settings.remote_github_login = Some(login.github_login.clone());
+        self.save_settings_quietly("Save remote session");
+        self.remote_server_url_edit = TextEdit::new(base_url);
+        self.remote_auth_status = Some(format!("Connected as @{}", login.github_login));
+        self.remote_auth_error = None;
+        self.start_remote_sse();
+        self.refresh_inbox();
+        if let Some((repo, number)) = self.selected_pr_key.as_deref().and_then(split_pr_key) {
+            self.spawn_remote_pr_bundle(&repo, number);
+        }
+        self.push_toast(
+            Tone::Success,
+            "Connected to remote reviewer",
+            Some(format!("Signed in as @{}.", login.github_login)),
+            tx,
+        );
+    }
+
+    /// Forgets the server session and returns to local-only `gh` mode. The
+    /// server URL is kept so reconnecting is one click.
+    pub fn disconnect_remote(&mut self, tx: &mut Tx) {
+        self.cancel_remote_auth();
+        self.stop_remote_sse();
+        self.clear_remote_session_state();
+        self.settings.remote_session_token = None;
+        self.settings.remote_github_login = None;
+        self.save_settings_quietly("Disconnect remote server");
+        self.remote_auth_status = None;
+        self.remote_auth_error = None;
+        self.push_toast(
+            Tone::Info,
+            "Disconnected from remote reviewer",
+            Some("Using the local GitHub CLI inbox.".into()),
+            tx,
+        );
+        self.refresh_inbox();
+    }
+
+    /// Turns the remote integration on/off without discarding the session.
+    pub fn set_remote_enabled(&mut self, enabled: bool) {
+        if self.settings.remote_enabled == enabled {
+            return;
+        }
+        self.settings.remote_enabled = enabled;
+        self.save_settings_quietly("Toggle remote server");
+        if self.is_remote_configured() {
+            self.start_remote_sse();
+        } else {
+            self.stop_remote_sse();
+            self.clear_remote_session_state();
+        }
+        self.refresh_inbox();
+    }
+
+    fn handle_remote_unauthorized(&mut self, tx: &mut Tx) {
+        if self.settings.remote_session_token.is_none() {
+            return;
+        }
+        self.stop_remote_sse();
+        self.clear_remote_session_state();
+        self.settings.remote_session_token = None;
+        self.save_settings_quietly("Expire remote session");
+        let msg = "Remote session expired. Sign in again.".to_string();
+        self.remote_connection = RemoteConnectionState::Error(msg.clone());
+        self.remote_auth_error = Some(msg);
+        self.log_error("Remote server", "Session rejected with 401 Unauthorized.");
+        self.push_toast(
+            Tone::Warning,
+            "Remote session expired",
+            Some("Falling back to the local GitHub CLI. Reconnect in Settings.".into()),
+            tx,
+        );
+    }
+
+    fn report_remote_error(&mut self, context: &str, err: &RemoteError, tx: &mut Tx, toast: bool) {
+        if err.is_unauthorized() {
+            self.handle_remote_unauthorized(tx);
+            return;
+        }
+        self.log_error(context, err.to_string());
+        if toast {
+            self.push_toast(Tone::Error, context.to_string(), Some(err.to_string()), tx);
+        }
+    }
+
+    // -- Server actions -----------------------------------------------------
+
+    /// `POST /api/v1/watcher/sync`
+    pub fn trigger_remote_sync(&mut self, tx: &mut Tx) {
+        let Some(client) = self.remote_client() else {
+            self.push_toast(Tone::Warning, "Remote reviewer not connected", None, tx);
+            return;
+        };
+        self.spawn_bg(move |tx, waker| {
+            let result = client.trigger_sync().map(|r| r.status);
+            let _ = tx.send(BackgroundMsg::RemoteActionDone {
+                action: RemoteAction::Sync,
+                result,
+            });
+            wake(&waker);
+        });
+    }
+
+    /// `POST /api/v1/prs/{owner}/{repo}/{number}/re-review` for the selected PR.
+    pub fn trigger_remote_rereview(&mut self, tx: &mut Tx) {
+        let Some(client) = self.remote_client() else {
+            self.push_toast(Tone::Warning, "Remote reviewer not connected", None, tx);
+            return;
+        };
+        let Some(key) = self.selected_pr_key.clone() else {
+            return;
+        };
+        let Some((repo, number)) = split_pr_key(&key) else {
+            return;
+        };
+        self.active_pr_remote_status = RemoteReviewStatus::Queued;
+        self.active_pr_remote_review_error = None;
+        if let Some(item) = self.remote_inbox_by_key.get_mut(&normalized_pr_key(&key)) {
+            item.review_status = RemoteReviewStatus::Queued;
+            item.review_error = None;
+        }
+        self.spawn_bg(move |tx, waker| {
+            let result = client.trigger_rereview(&repo, number).map(|r| r.status);
+            let _ = tx.send(BackgroundMsg::RemoteActionDone {
+                action: RemoteAction::ReReview { key },
+                result,
+            });
+            wake(&waker);
+        });
+    }
+
+    // -- Follow-ups ---------------------------------------------------------
+
+    fn upsert_follow_up(&mut self, msg: FollowUpMessage) {
+        if let Some(existing) = self
+            .active_follow_ups
+            .iter_mut()
+            .find(|m| m.id == msg.id && m.role == msg.role)
+        {
+            *existing = msg;
+        } else {
+            self.active_follow_ups.push(msg);
+        }
+    }
+
+    /// Replaces the conversation with the server's copy while keeping local
+    /// fork messages and optimistic prompts the server has not echoed yet.
+    fn merge_server_follow_ups(&mut self, server: Vec<FollowUpMessage>) {
+        let mut merged = server;
+        for m in std::mem::take(&mut self.active_follow_ups) {
+            let known = merged.iter().any(|s| {
+                (s.id == m.id && s.role == m.role)
+                    || (m.origin == FollowUpOrigin::Remote
+                        && m.role == FollowUpRole::User
+                        && s.role == FollowUpRole::User
+                        && s.text == m.text)
+            });
+            let keep = m.origin == FollowUpOrigin::Local || m.id.starts_with("pending-");
+            if !known && keep {
+                merged.push(m);
+            }
+        }
+        merged.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        self.active_follow_ups = merged;
+    }
+
+    /// Sends `follow_up_edit` to the selected target. While a remote answer is
+    /// streaming, a new remote prompt is sent as `steer`.
+    pub fn send_follow_up(&mut self, tx: &mut Tx) {
+        let text = self.follow_up_edit.text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(key) = self.selected_pr_key.clone() else {
+            return;
+        };
+        let Some((repo, number)) = split_pr_key(&key) else {
+            return;
+        };
+
+        match self.follow_up_target {
+            FollowUpTarget::RemoteSession => {
+                let Some(client) = self.remote_client() else {
+                    self.push_toast(
+                        Tone::Warning,
+                        "Remote reviewer not connected",
+                        Some("Connect in Settings or switch the follow-up target to Local fork.".into()),
+                        tx,
+                    );
+                    return;
+                };
+                let mode = match (self.follow_up_sending, self.follow_up_local_run.is_some()) {
+                    (true, true) => {
+                        self.push_toast(Tone::Info, "A local follow-up is still running", None, tx);
+                        return;
+                    }
+                    (true, false) => FollowUpMode::Steer,
+                    (false, _) => FollowUpMode::FollowUp,
+                };
+                self.follow_up_seq += 1;
+                let pending_id = format!("pending-{}", self.follow_up_seq);
+                self.active_follow_ups.push(FollowUpMessage {
+                    id: pending_id.clone(),
+                    role: FollowUpRole::User,
+                    origin: FollowUpOrigin::Remote,
+                    text: text.clone(),
+                    created_at: now_iso_timestamp(),
+                });
+                self.follow_up_edit = TextEdit::new("");
+                if mode == FollowUpMode::FollowUp {
+                    self.follow_up_sending = true;
+                    self.follow_up_streaming_id = None;
+                    self.follow_up_streaming_text.clear();
+                    self.follow_up_status = Some("Sending to remote session…".into());
+                }
+                self.spawn_bg(move |tx, waker| {
+                    let result = client.send_follow_up(&repo, number, &text, mode);
+                    let _ = tx.send(BackgroundMsg::FollowUpAccepted {
+                        key,
+                        pending_id,
+                        text,
+                        mode,
+                        result,
+                    });
+                    wake(&waker);
+                });
+            }
+            FollowUpTarget::LocalFork => {
+                if self.follow_up_sending {
+                    self.push_toast(Tone::Info, "A follow-up is already running", None, tx);
+                    return;
+                }
+                if self.is_headless_scene {
+                    return;
+                }
+                let Some(details) = self
+                    .active_pr
+                    .clone()
+                    .filter(|p| pr_key_eq(Some(&p.pr_key()), Some(&key)))
+                else {
+                    self.push_toast(Tone::Info, "Pull request details are still loading", None, tx);
+                    return;
+                };
+                self.follow_up_seq += 1;
+                let run = self.follow_up_seq;
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.follow_up_cancel_flag = Some(cancel.clone());
+                self.follow_up_local_run = Some(run);
+                self.follow_up_sending = true;
+                self.follow_up_streaming_id = Some(format!("local-{run}"));
+                self.follow_up_streaming_text.clear();
+                self.follow_up_status = Some("Starting local follow-up…".into());
+                self.active_follow_ups.push(FollowUpMessage {
+                    id: format!("local-{run}"),
+                    role: FollowUpRole::User,
+                    origin: FollowUpOrigin::Local,
+                    text: text.clone(),
+                    created_at: now_iso_timestamp(),
+                });
+                self.follow_up_edit = TextEdit::new("");
+
+                let client = self.remote_client();
+                let settings = self.settings.clone();
+                self.spawn_bg(move |tx, waker| {
+                    let progress = |event: LocalFollowUpEvent| {
+                        let _ = tx.send(BackgroundMsg::LocalFollowUpProgress {
+                            run,
+                            key: key.clone(),
+                            event,
+                        });
+                        wake(&waker);
+                    };
+                    let mut session = None;
+                    if let Some(client) = client {
+                        progress(LocalFollowUpEvent::Status("Downloading remote review session…".into()));
+                        match client.download_session_jsonl(&repo, number) {
+                            Ok(path) => session = path,
+                            Err(err) => progress(LocalFollowUpEvent::Status(format!(
+                                "Remote session unavailable ({err}); continuing without it."
+                            ))),
+                        }
+                    }
+                    let result = run_local_followup_with_fork_cancellable(
+                        &details,
+                        &settings,
+                        session.as_deref(),
+                        &text,
+                        Some(&cancel),
+                        progress,
+                    );
+                    let _ = tx.send(BackgroundMsg::LocalFollowUpFinished { run, key, result });
+                    wake(&waker);
+                });
+            }
+        }
+    }
+
+    /// Stops waiting for the current follow-up. A local fork is killed; a
+    /// remote answer keeps running on the server and still lands via SSE.
+    pub fn cancel_follow_up(&mut self, tx: &mut Tx) {
+        if let Some(flag) = self.follow_up_cancel_flag.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.follow_up_local_run = None;
+        if self.follow_up_sending {
+            self.follow_up_sending = false;
+            self.follow_up_streaming_id = None;
+            self.follow_up_streaming_text.clear();
+            self.follow_up_status = None;
+            self.push_toast(Tone::Info, "Follow-up cancelled", None, tx);
+        }
+    }
+
+    // -- Background message handling ---------------------------------------
+
+    fn apply_remote_bundle(&mut self, repo: &str, number: u64, bundle: RemotePrBundle) {
+        let key = format!("{repo}#{number}");
+        let norm_key = normalized_pr_key(&key);
+        self.active_pr_remote_status = bundle.review_status;
+        self.active_pr_has_remote_session = bundle.has_session;
+        self.active_pr_remote_review_error = bundle.review_error.clone();
+        if let Some(item) = self.remote_inbox_by_key.get_mut(&norm_key) {
+            item.review_status = bundle.review_status;
+            item.has_session = bundle.has_session;
+            item.review_error = bundle.review_error.clone();
+        }
+        self.merge_server_follow_ups(bundle.follow_ups);
+
+        if self.review_generating_key.is_none() && !bundle.transcript.is_empty() {
+            let start = bundle.transcript.len().saturating_sub(MAX_TRANSCRIPT_ENTRIES);
+            self.review_transcript = bundle.transcript[start..]
+                .iter()
+                .map(|e| e.to_transcript_entry())
+                .collect();
+        }
+
+        let active_matches = self
+            .active_pr
+            .as_ref()
+            .is_some_and(|p| pr_key_eq(Some(&p.pr_key()), Some(&key)));
+        let details_valid = bundle.details.repo.eq_ignore_ascii_case(repo)
+            && bundle.details.pull_request_number == number;
+        let threads = match &self.active_pr {
+            Some(p) if active_matches => p.review_threads.clone(),
+            _ => bundle.details.review_threads.clone(),
+        };
+        let remote_review = bundle.review.map(|mut r| {
+            r.findings = reconcile_published_findings(&r.findings, &threads);
+            r
+        });
+        let local_review = if active_matches {
+            self.active_review.clone()
+        } else if !self.is_headless_scene && details_valid {
+            load_saved_review_for_pr(&bundle.details)
+        } else {
+            None
+        };
+        let (chosen, adopted) = merge_remote_review(local_review, remote_review);
+
+        if adopted
+            && !self.is_headless_scene
+            && let Some(review) = &chosen
+        {
+            let head_sha = if review.reviewed_head_sha.is_empty() {
+                bundle.details.head_sha.as_str()
+            } else {
+                review.reviewed_head_sha.as_str()
+            };
+            if !head_sha.is_empty() {
+                let _ = ReviewStore::default().save_generated_review(repo, number, head_sha, review);
+            }
+        }
+
+        if active_matches {
+            if adopted {
+                self.set_active_review(chosen);
+            }
+        } else if details_valid {
+            // Show server data instantly while the local `gh` load finishes.
+            let mut details = bundle.details;
+            details.body = rewrite_github_asset_urls(&details.body, repo, &details.head_ref_name);
+            self.pr_loading = false;
+            self.diff_loading = details.diff.is_empty() && details.changed_files_count != 0;
+            self.pr_error = None;
+            self.apply_loaded_pr(details, chosen);
+        }
+    }
+
+    fn handle_remote_event(&mut self, event: RemoteServerEvent, tx: &mut Tx) -> bool {
+        let key = event.pr_key();
+        let norm_key = key.as_deref().map(normalized_pr_key);
+        let is_selected = pr_key_eq(key.as_deref(), self.selected_pr_key.as_deref());
+        match event {
+            RemoteServerEvent::InboxUpdated => {
+                self.spawn_inbox_fetch(true);
+                false
+            }
+            RemoteServerEvent::PrStatus {
+                review_status,
+                head_sha,
+                error,
+                ..
+            } => {
+                if let Some(item) = norm_key
+                    .as_ref()
+                    .and_then(|k| self.remote_inbox_by_key.get_mut(k))
+                {
+                    item.review_status = review_status;
+                    if let Some(sha) = &head_sha {
+                        item.head_sha = sha.clone();
+                    }
+                    item.review_error = error.clone();
+                }
+                if is_selected {
+                    self.active_pr_remote_status = review_status;
+                    self.active_pr_remote_review_error = error;
+                }
+                true
+            }
+            RemoteServerEvent::Transcript { entry, .. } => {
+                if is_selected && self.review_generating_key.is_none() {
+                    self.review_transcript.push(entry.to_transcript_entry());
+                    if self.review_transcript.len() > MAX_TRANSCRIPT_ENTRIES {
+                        let excess = self.review_transcript.len() - MAX_TRANSCRIPT_ENTRIES;
+                        self.review_transcript.drain(..excess);
+                    }
+                    return true;
+                }
+                false
+            }
+            RemoteServerEvent::FollowUpDelta {
+                follow_up_id,
+                delta,
+                ..
+            } => {
+                let remote_waiting = self.follow_up_sending && self.follow_up_local_run.is_none();
+                if is_selected
+                    && remote_waiting
+                    && self
+                        .follow_up_streaming_id
+                        .as_deref()
+                        .is_none_or(|id| id == follow_up_id)
+                {
+                    self.follow_up_streaming_id = Some(follow_up_id);
+                    self.follow_up_streaming_text.push_str(&delta);
+                    self.follow_up_status = None;
+                    return true;
+                }
+                false
+            }
+            RemoteServerEvent::FollowUpDone {
+                follow_up_id,
+                message,
+                ..
+            } => {
+                if !is_selected {
+                    return false;
+                }
+                self.upsert_follow_up(message);
+                if self.follow_up_local_run.is_none()
+                    && (self.follow_up_streaming_id.as_deref() == Some(follow_up_id.as_str())
+                        || self.follow_up_streaming_id.is_none())
+                {
+                    self.follow_up_sending = false;
+                    self.follow_up_streaming_id = None;
+                    self.follow_up_streaming_text.clear();
+                    self.follow_up_status = None;
+                }
+                true
+            }
+            RemoteServerEvent::ReviewReady { head_sha, .. } => {
+                if let Some(item) = norm_key
+                    .as_ref()
+                    .and_then(|k| self.remote_inbox_by_key.get_mut(k))
+                {
+                    item.review_status = RemoteReviewStatus::Ready;
+                    item.review_error = None;
+                    if let Some(sha) = &head_sha {
+                        item.head_sha = sha.clone();
+                        item.last_reviewed_sha = Some(sha.clone());
+                    }
+                }
+                if is_selected && let Some((repo, number)) = key.as_deref().and_then(split_pr_key) {
+                    self.active_pr_remote_status = RemoteReviewStatus::Ready;
+                    self.active_pr_remote_review_error = None;
+                    self.spawn_remote_pr_bundle(&repo, number);
+                    self.push_toast(
+                        Tone::Success,
+                        "AI review ready",
+                        Some(format!("Remote pre-review finished for {repo}#{number}.")),
+                        tx,
+                    );
+                }
+                true
+            }
+            RemoteServerEvent::ReviewFailed { error, .. } => {
+                if let Some(item) = norm_key
+                    .as_ref()
+                    .and_then(|k| self.remote_inbox_by_key.get_mut(k))
+                {
+                    item.review_status = RemoteReviewStatus::Failed;
+                    item.review_error = error.clone();
+                }
+                if is_selected {
+                    self.active_pr_remote_status = RemoteReviewStatus::Failed;
+                    self.active_pr_remote_review_error = error.clone();
+                    if let Some(k) = &key {
+                        self.log_error(
+                            format!("Remote review for {k}"),
+                            error.unwrap_or_else(|| "Remote review failed.".into()),
+                        );
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Handles every remote / follow-up `BackgroundMsg`. Returns whether the UI changed.
+    fn handle_remote_msg(&mut self, msg: BackgroundMsg, tx: &mut Tx) -> bool {
+        match msg {
+            BackgroundMsg::RemoteHealthChecked { base_url, result } => {
+                if self.remote_url_candidate().ok().as_deref() != Some(base_url.as_str()) {
+                    return false;
+                }
+                match result {
+                    Ok(health) => {
+                        self.remote_health = Some(health);
+                        self.remote_auth_error = None;
+                    }
+                    Err(err) => {
+                        self.remote_health = None;
+                        self.remote_auth_error = Some(err);
+                    }
+                }
+            }
+            BackgroundMsg::RemoteOAuthStarted {
+                attempt,
+                authorize_url,
+            } => {
+                if attempt != self.remote_auth_attempt || !self.remote_auth_busy {
+                    return false;
+                }
+                match tx.open_url(&authorize_url) {
+                    Ok(()) => {
+                        self.remote_auth_status =
+                            Some("Finish signing in with GitHub in your browser…".into());
+                    }
+                    Err(err) => {
+                        self.remote_auth_status =
+                            Some(format!("Open this URL to sign in: {authorize_url}"));
+                        self.remote_auth_error = Some(format!("Could not open the browser: {err}"));
+                    }
+                }
+            }
+            BackgroundMsg::RemoteAuthCompleted {
+                attempt,
+                base_url,
+                result,
+            } => {
+                if attempt != self.remote_auth_attempt {
+                    return false;
+                }
+                self.remote_auth_busy = false;
+                self.remote_oauth_cancel = None;
+                match result {
+                    Ok(login) => self.apply_remote_session(base_url, login, tx),
+                    Err(err) => {
+                        self.remote_auth_status = None;
+                        self.remote_auth_error = Some(err.clone());
+                        self.log_error("Remote sign-in", &err);
+                        self.push_toast(Tone::Error, "Remote sign-in failed", Some(err), tx);
+                    }
+                }
+            }
+            BackgroundMsg::RemoteMeLoaded(result) => match result {
+                Ok(me) => self.remote_me = Some(me),
+                Err(err) => self.report_remote_error("Remote profile", &err, tx, false),
+            },
+            BackgroundMsg::RemoteSseStatus { generation, status } => {
+                if generation != self.remote_sse_generation {
+                    return false;
+                }
+                match status {
+                    RemoteStreamStatus::Connecting => {
+                        if !matches!(self.remote_connection, RemoteConnectionState::Error(_)) {
+                            self.remote_connection = RemoteConnectionState::Connecting;
+                        }
+                    }
+                    RemoteStreamStatus::Connected => {
+                        self.remote_connection = RemoteConnectionState::Connected;
+                        if self.remote_sse_had_connection {
+                            // Catch up on anything missed while disconnected.
+                            self.spawn_inbox_fetch(true);
+                            if let Some((repo, number)) =
+                                self.selected_pr_key.as_deref().and_then(split_pr_key)
+                            {
+                                self.spawn_remote_pr_bundle(&repo, number);
+                            }
+                        }
+                        self.remote_sse_had_connection = true;
+                    }
+                    RemoteStreamStatus::Reconnecting { error, retry_in } => {
+                        self.remote_connection = RemoteConnectionState::Error(format!(
+                            "{error} (retrying in {}s)",
+                            retry_in.as_secs().max(1)
+                        ));
+                    }
+                    RemoteStreamStatus::Unauthorized => self.handle_remote_unauthorized(tx),
+                }
+            }
+            BackgroundMsg::RemoteSseEvent { generation, event } => {
+                if generation != self.remote_sse_generation {
+                    return false;
+                }
+                return self.handle_remote_event(event, tx);
+            }
+            BackgroundMsg::RemoteInboxLoaded { quiet, result } => match result {
+                Ok(items) => {
+                    let list: Vec<GitHubPullRequestSummary> =
+                        items.iter().map(|i| i.summary.clone()).collect();
+                    self.remote_inbox_by_key = items
+                        .into_iter()
+                        .map(|i| (normalized_pr_key(&i.key()), i))
+                        .collect();
+                    self.inbox_loading = false;
+                    self.apply_inbox_list(list);
+                }
+                Err(err) => {
+                    if !quiet {
+                        // The local `gh` fallback result follows as `InboxLoaded`.
+                        self.remote_inbox_by_key.clear();
+                    }
+                    self.report_remote_error("Remote inbox", &err, tx, false);
+                }
+            },
+            BackgroundMsg::RemotePrBundleLoaded {
+                repo,
+                number,
+                result,
+            } => {
+                let target_key = format!("{repo}#{number}");
+                if !pr_key_eq(self.selected_pr_key.as_deref(), Some(&target_key)) {
+                    return false;
+                }
+                match result {
+                    Ok(bundle) => self.apply_remote_bundle(&repo, number, bundle),
+                    Err(err) if err.is_not_found() => {
+                        self.active_pr_remote_status = RemoteReviewStatus::None;
+                        self.active_pr_has_remote_session = false;
+                    }
+                    Err(err) => {
+                        self.report_remote_error(&format!("Remote PR {repo}#{number}"), &err, tx, false)
+                    }
+                }
+            }
+            BackgroundMsg::RemoteActionDone { action, result } => match (action, result) {
+                (RemoteAction::Sync, Ok(_)) => {
+                    self.push_toast(Tone::Info, "Remote inbox sync started", None, tx);
+                }
+                (RemoteAction::ReReview { key }, Ok(_)) => {
+                    self.push_toast(Tone::Info, "Remote re-review queued", Some(key), tx);
+                }
+                (RemoteAction::Sync, Err(err)) => {
+                    self.report_remote_error("Remote sync failed", &err, tx, true);
+                }
+                (RemoteAction::ReReview { key }, Err(err)) => {
+                    if pr_key_eq(self.selected_pr_key.as_deref(), Some(&key))
+                        && self.active_pr_remote_status == RemoteReviewStatus::Queued
+                    {
+                        self.active_pr_remote_status = RemoteReviewStatus::None;
+                    }
+                    self.report_remote_error("Remote re-review failed", &err, tx, true);
+                }
+            },
+            BackgroundMsg::FollowUpAccepted {
+                key,
+                pending_id,
+                text,
+                mode,
+                result,
+            } => {
+                let is_selected = pr_key_eq(self.selected_pr_key.as_deref(), Some(&key));
+                match result {
+                    Ok(resp) => {
+                        if !is_selected {
+                            return false;
+                        }
+                        let already_known = self
+                            .active_follow_ups
+                            .iter()
+                            .any(|m| m.id == resp.follow_up_id && m.role == FollowUpRole::User);
+                        if let Some(pending) =
+                            self.active_follow_ups.iter_mut().find(|m| m.id == pending_id)
+                            && !already_known
+                        {
+                            pending.id = resp.follow_up_id.clone();
+                        }
+                        if mode == FollowUpMode::FollowUp
+                            && self.follow_up_sending
+                            && self.follow_up_streaming_id.is_none()
+                        {
+                            self.follow_up_streaming_id = Some(resp.follow_up_id);
+                            self.follow_up_status = Some("Remote reviewer is thinking…".into());
+                        }
+                    }
+                    Err(err) => {
+                        if is_selected {
+                            self.active_follow_ups.retain(|m| m.id != pending_id);
+                            if mode == FollowUpMode::FollowUp && self.follow_up_local_run.is_none() {
+                                self.follow_up_sending = false;
+                                self.follow_up_streaming_id = None;
+                                self.follow_up_streaming_text.clear();
+                                self.follow_up_status = None;
+                            }
+                            if self.follow_up_edit.text.trim().is_empty() {
+                                self.follow_up_edit = TextEdit::new(text);
+                            }
+                        }
+                        self.report_remote_error("Follow-up failed", &err, tx, true);
+                    }
+                }
+            }
+            BackgroundMsg::LocalFollowUpProgress { run, key, event } => {
+                if self.follow_up_local_run != Some(run)
+                    || !pr_key_eq(self.selected_pr_key.as_deref(), Some(&key))
+                {
+                    return false;
+                }
+                match event {
+                    LocalFollowUpEvent::TextDelta(delta) => {
+                        self.follow_up_streaming_text.push_str(&delta);
+                        self.follow_up_status = None;
+                    }
+                    LocalFollowUpEvent::Status(status) => self.follow_up_status = Some(status),
+                    LocalFollowUpEvent::ToolUse(entry) => self.follow_up_status = Some(entry.text),
+                }
+            }
+            BackgroundMsg::LocalFollowUpFinished { run, key, result } => {
+                if self.follow_up_local_run != Some(run) {
+                    return false;
+                }
+                self.follow_up_local_run = None;
+                self.follow_up_cancel_flag = None;
+                self.follow_up_sending = false;
+                self.follow_up_streaming_id = None;
+                self.follow_up_streaming_text.clear();
+                self.follow_up_status = None;
+                match result {
+                    Ok(text) => {
+                        if pr_key_eq(self.selected_pr_key.as_deref(), Some(&key)) {
+                            self.upsert_follow_up(FollowUpMessage {
+                                id: format!("local-{run}"),
+                                role: FollowUpRole::Assistant,
+                                origin: FollowUpOrigin::Local,
+                                text,
+                                created_at: now_iso_timestamp(),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        self.log_error(format!("Local follow-up on {key}"), &err);
+                        self.push_toast(Tone::Error, "Local follow-up failed", Some(err), tx);
+                    }
+                }
+            }
+            // Non-remote messages are handled in `drain_background`.
+            _ => return false,
+        }
+        true
     }
 }
 
@@ -3017,6 +4497,350 @@ mod tests {
             diff_error: None,
         });
         assert!(state.drain_background(&mut tx));
+    }
+
+    fn make_review(generated_at: &str, findings: Vec<ReviewFinding>) -> GeneratedReview {
+        GeneratedReview {
+            summary: "Summary".into(),
+            publishable_body: "Body".into(),
+            verdict_recommendation: VerdictRecommendation::Comment,
+            severity: ReviewSeverity::Medium,
+            findings,
+            inline_comments: vec![],
+            raw_output: String::new(),
+            model_label: "pi".into(),
+            generated_at: generated_at.into(),
+            reviewed_head_sha: "abc123".into(),
+            diff_was_truncated: false,
+            context_mode: None,
+        }
+    }
+
+    #[test]
+    fn merge_remote_review_prefers_newer_and_carries_publication() {
+        let mut published = make_finding("f1", "body");
+        published.publication = Some(ReviewFindingPublication {
+            state: "published".into(),
+            published_at: None,
+            comment_url: Some("https://github.com/o/r/pull/1#c1".into()),
+        });
+        let local = make_review("2026-11-24T10:00:00Z", vec![published]);
+        let remote = make_review(
+            "2026-11-24T11:00:00Z",
+            vec![make_finding("f1", "body"), make_finding("f2", "new")],
+        );
+
+        let (chosen, adopted) = merge_remote_review(Some(local.clone()), Some(remote.clone()));
+        let chosen = chosen.unwrap();
+        assert!(adopted);
+        assert_eq!(chosen.generated_at, "2026-11-24T11:00:00Z");
+        assert!(chosen.findings[0].is_published());
+        assert!(!chosen.findings[1].is_published());
+
+        // Local wins ties and newer local reviews (preserves user edits).
+        let (kept, adopted) = merge_remote_review(Some(remote.clone()), Some(remote.clone()));
+        assert!(!adopted);
+        assert_eq!(kept.unwrap().findings.len(), 2);
+        let (kept, adopted) = merge_remote_review(Some(remote.clone()), Some(local));
+        assert!(!adopted);
+        assert_eq!(kept.unwrap().generated_at, "2026-11-24T11:00:00Z");
+
+        assert_eq!(merge_remote_review(None, None), (None, false));
+        assert!(merge_remote_review(None, Some(remote)).1);
+    }
+
+    #[test]
+    fn split_pr_key_parses_repo_and_number() {
+        assert_eq!(split_pr_key("o/r#12"), Some(("o/r".to_string(), 12)));
+        assert_eq!(split_pr_key("o/r#0"), None);
+        assert_eq!(split_pr_key("o/r"), None);
+        assert_eq!(split_pr_key("#3"), None);
+    }
+
+    #[test]
+    fn settings_dirty_tracks_remote_server_url() {
+        let mut state = AppState {
+            is_headless_scene: true,
+            ..Default::default()
+        };
+        state.settings.remote_server_url = Some("https://reviewer.example.com".into());
+        state.discard_settings_edits();
+        assert!(!state.is_settings_dirty());
+
+        state.remote_server_url_edit = TextEdit::new("https://reviewer.example.com/ ");
+        assert!(!state.is_settings_dirty());
+
+        state.remote_server_url_edit = TextEdit::new("https://other.example.com");
+        assert!(state.is_settings_dirty());
+
+        state.discard_settings_edits();
+        assert_eq!(state.remote_server_url_edit.text, "https://reviewer.example.com");
+        assert!(!state.is_settings_dirty());
+    }
+
+    #[test]
+    fn remote_configuration_requires_enabled_url_and_token() {
+        let mut state = AppState {
+            is_headless_scene: true,
+            ..Default::default()
+        };
+        state.settings.remote_enabled = true;
+        state.settings.remote_server_url = Some("https://reviewer.example.com".into());
+        state.settings.remote_session_token = None;
+        assert!(!state.is_remote_configured());
+        state.settings.remote_session_token = Some("tok".into());
+        assert!(state.is_remote_configured());
+        // Headless scenes never talk to the network.
+        assert!(state.remote_client().is_none());
+        state.settings.remote_enabled = false;
+        assert!(!state.is_remote_configured());
+    }
+
+    #[test]
+    fn remote_sse_events_update_active_pr_and_follow_ups() {
+        let mut state = AppState {
+            is_headless_scene: true,
+            selected_pr_key: Some("o/r#1".into()),
+            remote_sse_generation: 5,
+            ..Default::default()
+        };
+        state.remote_inbox_by_key.insert(
+            "o/r#1".into(),
+            RemoteInboxItem {
+                summary: GitHubPullRequestSummary {
+                    repo: "o/r".into(),
+                    number: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut tx = Tx::default();
+        let send = |state: &AppState, generation: u64, event: RemoteServerEvent| {
+            let _ = state
+                .bg_tx
+                .send(BackgroundMsg::RemoteSseEvent { generation, event });
+        };
+
+        // Events from a stale stream generation are dropped.
+        send(
+            &state,
+            4,
+            RemoteServerEvent::PrStatus {
+                repo: "o/r".into(),
+                number: 1,
+                review_status: RemoteReviewStatus::Reviewing,
+                head_sha: None,
+                error: None,
+            },
+        );
+        assert!(!state.drain_background(&mut tx));
+        assert_eq!(state.active_pr_remote_status, RemoteReviewStatus::None);
+
+        send(
+            &state,
+            5,
+            RemoteServerEvent::PrStatus {
+                repo: "o/r".into(),
+                number: 1,
+                review_status: RemoteReviewStatus::Reviewing,
+                head_sha: Some("def".into()),
+                error: None,
+            },
+        );
+        send(
+            &state,
+            5,
+            RemoteServerEvent::Transcript {
+                repo: "o/r".into(),
+                number: 1,
+                entry: crate::model::RemoteTranscriptEntry {
+                    kind: "status".into(),
+                    text: "Reviewing diff".into(),
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(state.drain_background(&mut tx));
+        assert_eq!(state.active_pr_remote_status, RemoteReviewStatus::Reviewing);
+        assert_eq!(state.remote_inbox_by_key["o/r#1"].head_sha, "def");
+        assert_eq!(state.review_transcript.last().unwrap().text, "Reviewing diff");
+
+        // Streaming deltas only render while a remote follow-up is pending.
+        send(
+            &state,
+            5,
+            RemoteServerEvent::FollowUpDelta {
+                repo: "o/r".into(),
+                number: 1,
+                follow_up_id: "fu-1".into(),
+                delta: "ignored".into(),
+            },
+        );
+        assert!(!state.drain_background(&mut tx));
+        assert!(state.follow_up_streaming_text.is_empty());
+
+        state.follow_up_sending = true;
+        for delta in ["Hel", "lo"] {
+            send(
+                &state,
+                5,
+                RemoteServerEvent::FollowUpDelta {
+                    repo: "o/r".into(),
+                    number: 1,
+                    follow_up_id: "fu-1".into(),
+                    delta: delta.into(),
+                },
+            );
+        }
+        assert!(state.drain_background(&mut tx));
+        assert_eq!(state.follow_up_streaming_id.as_deref(), Some("fu-1"));
+        assert_eq!(state.follow_up_streaming_text, "Hello");
+
+        send(
+            &state,
+            5,
+            RemoteServerEvent::FollowUpDone {
+                repo: "o/r".into(),
+                number: 1,
+                follow_up_id: "fu-1".into(),
+                message: FollowUpMessage {
+                    id: "fu-1".into(),
+                    role: FollowUpRole::Assistant,
+                    origin: FollowUpOrigin::Remote,
+                    text: "Hello".into(),
+                    created_at: "2026-11-24T12:00:00Z".into(),
+                },
+            },
+        );
+        send(
+            &state,
+            5,
+            RemoteServerEvent::ReviewFailed {
+                repo: "o/r".into(),
+                number: 1,
+                error: Some("pi crashed".into()),
+            },
+        );
+        assert!(state.drain_background(&mut tx));
+        assert!(!state.follow_up_sending);
+        assert!(state.follow_up_streaming_text.is_empty());
+        assert_eq!(state.active_follow_ups.len(), 1);
+        assert_eq!(state.active_pr_remote_status, RemoteReviewStatus::Failed);
+        assert_eq!(state.active_pr_remote_review_error.as_deref(), Some("pi crashed"));
+        assert_eq!(
+            state.remote_inbox_by_key["o/r#1"].review_status,
+            RemoteReviewStatus::Failed
+        );
+    }
+
+    #[test]
+    fn remote_bundle_shows_details_instantly_and_merges_follow_ups() {
+        let mut state = AppState {
+            is_headless_scene: true,
+            selected_pr_key: Some("o/r#7".into()),
+            ..Default::default()
+        };
+        state.active_follow_ups = vec![
+            FollowUpMessage {
+                id: "pending-1".into(),
+                role: FollowUpRole::User,
+                origin: FollowUpOrigin::Remote,
+                text: "Check queue.rs".into(),
+                created_at: "2026-11-24T12:09:00Z".into(),
+            },
+            FollowUpMessage {
+                id: "local-2".into(),
+                role: FollowUpRole::Assistant,
+                origin: FollowUpOrigin::Local,
+                text: "Local answer".into(),
+                created_at: "2026-11-24T12:20:00Z".into(),
+            },
+        ];
+        let bundle = RemotePrBundle {
+            details: GitHubPullRequestDetails {
+                repo: "o/r".into(),
+                pull_request_number: 7,
+                title: "Queue fix".into(),
+                author: "octocat".into(),
+                head_sha: "abc123".into(),
+                ..Default::default()
+            },
+            review_status: RemoteReviewStatus::Ready,
+            last_reviewed_sha: Some("abc123".into()),
+            review_error: None,
+            review: Some(make_review("2026-11-24T12:05:00Z", vec![make_finding("f1", "x")])),
+            transcript: vec![crate::model::RemoteTranscriptEntry {
+                kind: "summary".into(),
+                text: "Done".into(),
+                ..Default::default()
+            }],
+            follow_ups: vec![FollowUpMessage {
+                id: "fu-1".into(),
+                role: FollowUpRole::User,
+                origin: FollowUpOrigin::Remote,
+                text: "Check queue.rs".into(),
+                created_at: "2026-11-24T12:10:00Z".into(),
+            }],
+            has_session: true,
+        };
+        let _ = state.bg_tx.send(BackgroundMsg::RemotePrBundleLoaded {
+            repo: "o/r".into(),
+            number: 7,
+            result: Ok(bundle),
+        });
+        let mut tx = Tx::default();
+        assert!(state.drain_background(&mut tx));
+
+        assert_eq!(state.active_pr.as_ref().map(|p| p.pr_key()).as_deref(), Some("o/r#7"));
+        assert_eq!(state.active_review.as_ref().map(|r| r.findings.len()), Some(1));
+        assert!(state.active_pr_has_remote_session);
+        assert_eq!(state.active_pr_remote_status, RemoteReviewStatus::Ready);
+        assert_eq!(state.review_transcript.len(), 1);
+        // Optimistic prompt deduped against the server copy; local answer kept.
+        let ids: Vec<&str> = state.active_follow_ups.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["fu-1", "local-2"]);
+    }
+
+    #[test]
+    fn remote_pr_key_matching_and_inbox_lookup_are_case_insensitive() {
+        let mut state = AppState {
+            is_headless_scene: true,
+            selected_pr_key: Some("Octo/Repo#1".into()),
+            remote_sse_generation: 1,
+            ..Default::default()
+        };
+        state.remote_inbox_by_key.insert(
+            normalized_pr_key("Octo/Repo#1"),
+            RemoteInboxItem {
+                summary: GitHubPullRequestSummary {
+                    repo: "Octo/Repo".into(),
+                    number: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(state.remote_inbox_item("octo/repo#1").is_some());
+        assert!(state.remote_inbox_item("OCTO/REPO#1").is_some());
+
+        let mut tx = Tx::default();
+        let _ = state.bg_tx.send(BackgroundMsg::RemoteSseEvent {
+            generation: 1,
+            event: RemoteServerEvent::PrStatus {
+                repo: "octo/repo".into(),
+                number: 1,
+                review_status: RemoteReviewStatus::Reviewing,
+                head_sha: Some("abc999".into()),
+                error: None,
+            },
+        });
+        assert!(state.drain_background(&mut tx));
+        assert_eq!(state.active_pr_remote_status, RemoteReviewStatus::Reviewing);
+        assert_eq!(
+            state.remote_inbox_item("Octo/Repo#1").unwrap().head_sha,
+            "abc999"
+        );
     }
 
     #[test]
