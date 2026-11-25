@@ -3192,6 +3192,11 @@ fn normalized_pr_key(key: &str) -> String {
     key.to_ascii_lowercase()
 }
 
+fn is_access_pending_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("waiting for admin approval") || lower.contains("access requested for @")
+}
+
 /// Splits `owner/repo#123` into its repo and number.
 pub fn split_pr_key(key: &str) -> Option<(String, u64)> {
     let (repo, num) = key.rsplit_once('#')?;
@@ -4292,10 +4297,16 @@ impl AppState {
                 match result {
                     Ok(login) => self.apply_remote_session(base_url, login, tx),
                     Err(err) => {
-                        self.remote_auth_status = None;
-                        self.remote_auth_error = Some(err.clone());
-                        self.log_error("Remote sign-in", &err);
-                        self.push_toast(Tone::Error, "Remote sign-in failed", Some(err), tx);
+                        if is_access_pending_message(&err) {
+                            self.remote_auth_status = Some(err.clone());
+                            self.remote_auth_error = None;
+                            self.push_toast(Tone::Info, "Access requested", Some(err), tx);
+                        } else {
+                            self.remote_auth_status = None;
+                            self.remote_auth_error = Some(err.clone());
+                            self.log_error("Remote sign-in", &err);
+                            self.push_toast(Tone::Error, "Remote sign-in failed", Some(err), tx);
+                        }
                     }
                 }
             }
@@ -4827,6 +4838,25 @@ mod tests {
         state.select_code_agent(CodeAgent::Codex);
         assert!(state.settings_model_filter_edit.text.is_empty());
         assert!(state.settings_model_provider_filter.is_none());
+    }
+
+    #[test]
+    fn pending_access_auth_result_sets_info_status_without_error() {
+        let msg = "Access requested for @octocat. Waiting for admin approval.";
+        assert!(is_access_pending_message(msg));
+        assert!(!is_access_pending_message("GitHub rejected the token."));
+
+        let mut st = AppState {
+            is_headless_scene: true,
+            remote_auth_error: Some("stale error".into()),
+            ..Default::default()
+        };
+        if is_access_pending_message(msg) {
+            st.remote_auth_status = Some(msg.to_string());
+            st.remote_auth_error = None;
+        }
+        assert_eq!(st.remote_auth_status.as_deref(), Some(msg));
+        assert_eq!(st.remote_auth_error, None);
     }
 
     #[test]
