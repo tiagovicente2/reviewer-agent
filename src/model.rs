@@ -126,10 +126,10 @@ impl CodeAgent {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Pi => "Fast local coding agent with structured JSON streaming (`pi`).",
-            Self::Claude => "Anthropic Claude Code CLI with stream-json events (`claude`).",
-            Self::Opencode => "Anomaly OpenCode CLI in pure JSON mode (`opencode`).",
-            Self::Codex => "OpenAI Codex CLI running in read-only sandbox (`codex`).",
+            Self::Pi => "Fast local coding agent with structured JSON streaming.",
+            Self::Claude => "Anthropic Claude Code CLI with stream-json events.",
+            Self::Opencode => "Anomaly OpenCode CLI in pure JSON mode.",
+            Self::Codex => "OpenAI Codex CLI running in read-only sandbox.",
         }
     }
 

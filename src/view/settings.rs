@@ -47,6 +47,17 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
         .gap(10.0)
         .center_y()
         .child(
+            Button::new("Setup Wizard")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .icon(&icons::REVIEW)
+                .on_press(|s: &mut AppState| {
+                    s.open_onboarding();
+                })
+                .build(k)
+                .key("settings-open-onboarding-btn"),
+        )
+        .child(
             text(if dirty {
                 "Unsaved settings changes"
             } else {
@@ -156,9 +167,16 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                                     .color(c.text_base),
                             )
                             .child(
-                                text(format!("`{}`", agent.binary_name()))
-                                    .font(mono_small(k))
-                                    .color(c.text_faint),
+                                row()
+                                    .px(5.0)
+                                    .py(1.0)
+                                    .radius(4.0)
+                                    .fill(c.layer_03)
+                                    .child(
+                                        text(agent.binary_name())
+                                            .font(mono_small(k))
+                                            .color(c.text_muted),
+                                    ),
                             ),
                     )
                     .child(
@@ -368,7 +386,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                         .color(c.text_base),
                 )
                 .child(
-                    text("Lazily maintain a blobless bare cache in `~/.cache/reviewer-agent/repos` when a PR's repository is not cloned locally.")
+                    text("Lazily maintain a blobless bare cache in ~/.cache/reviewer-agent/repos when a PR's repository is not cloned locally.")
                         .font(k.ty.small)
                         .color(c.text_muted)
                         .wrap(),
@@ -390,7 +408,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
     let mut roots_list = col().w_full().gap(6.0);
     if s.settings.local_repo_roots.is_empty() {
         roots_list = roots_list.child(
-            text("Auto-scanning `~/Projects`, `~/Code`, `~/dev`, `~/src`, `~/workspace`, and `~/repos`. Add custom folders below to override.")
+            text("Auto-scanning ~/Projects, ~/Code, ~/dev, ~/src, ~/workspace, and ~/repos. Add custom folders below to override.")
                 .font(k.ty.small)
                 .color(c.text_muted)
                 .wrap(),
@@ -589,7 +607,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
         k,
         "preferences-card",
         "Review Language & Export",
-        "Configure the human-readable output language and default folder for exported `.md` reviews.",
+        "Configure the human-readable output language and default folder for exported Markdown (.md) reviews.",
         col()
             .w_full()
             .gap(12.0)
@@ -707,7 +725,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
         k,
         "instructions-card",
         "Custom Reviewer Instructions",
-        "Stored in `~/.config/reviewer-agent/reviewer-instructions.json` and appended to the AI system prompt.",
+        "Stored in ~/.config/reviewer-agent/reviewer-instructions.json and appended to the AI system prompt.",
         col()
             .w_full()
             .gap(10.0)
@@ -738,7 +756,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
             s.auth.username.as_deref().unwrap_or("user")
         )
     } else if !s.auth.cli_installed {
-        "GitHub CLI (`gh`) not found in PATH".to_string()
+        "GitHub CLI (gh) not found in PATH".to_string()
     } else {
         s.auth
             .error
@@ -969,7 +987,7 @@ fn remote_card(s: &AppState, k: &Kit) -> El {
 
     let url_input = TextInput::new(&s.remote_server_url_edit)
         .label("Remote server URL")
-        .placeholder("https://reviewer.example.com")
+        .placeholder("https://reviewer.arpgg.io")
         .leading_icon(&icons::SERVER)
         .width(None)
         .on_edit(|s: &mut AppState| &mut s.remote_server_url_edit)
@@ -1029,6 +1047,16 @@ fn remote_card(s: &AppState, k: &Kit) -> El {
         );
     }
 
+    let oauth_available = s
+        .remote_health
+        .as_ref()
+        .map(|h| h.oauth_configured)
+        .unwrap_or(false);
+    let oauth_explicitly_off = s
+        .remote_health
+        .as_ref()
+        .is_some_and(|h| !h.oauth_configured);
+
     let mut actions = row().gap(6.0).center_y().flex_wrap();
     if configured {
         actions = actions.child(
@@ -1052,27 +1080,56 @@ fn remote_card(s: &AppState, k: &Kit) -> El {
                 .key("settings-remote-cancel-auth"),
         );
     } else if !configured {
-        actions = actions
-            .child(
-                Button::new("GitHub OAuth")
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .icon(&icons::GITHUB)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.trigger_remote_oauth_login(tx))
-                    .build(k)
-                    .key("settings-remote-oauth-btn"),
-            )
-            .child(
-                Button::new("Connect via local gh")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .disabled(!s.auth.authenticated)
-                    .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
-                        s.trigger_remote_connect_with_gh(tx)
-                    })
-                    .build(k)
-                    .key("settings-remote-gh-btn"),
-            );
+        if oauth_available {
+            actions = actions
+                .child(
+                    Button::new("GitHub OAuth")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::GITHUB)
+                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                            s.trigger_remote_oauth_login(tx)
+                        })
+                        .build(k)
+                        .key("settings-remote-oauth-btn"),
+                )
+                .child(
+                    Button::new("Connect via local gh")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .disabled(!s.auth.authenticated)
+                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                            s.trigger_remote_connect_with_gh(tx)
+                        })
+                        .build(k)
+                        .key("settings-remote-gh-btn"),
+                );
+        } else {
+            actions = actions
+                .child(
+                    Button::new("Connect via local gh")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::GITHUB)
+                        .disabled(!s.auth.authenticated)
+                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                            s.trigger_remote_connect_with_gh(tx)
+                        })
+                        .build(k)
+                        .key("settings-remote-gh-btn"),
+                )
+                .child(
+                    Button::new("GitHub OAuth")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(oauth_explicitly_off)
+                        .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                            s.trigger_remote_oauth_login(tx)
+                        })
+                        .build(k)
+                        .key("settings-remote-oauth-btn"),
+                );
+        }
     }
     if has_session {
         actions = actions.child(
@@ -1105,6 +1162,14 @@ fn remote_card(s: &AppState, k: &Kit) -> El {
         .child(toggle_row)
         .child(url_row)
         .child(status_row);
+    if oauth_explicitly_off && !configured {
+        body = body.child(
+            text("Browser OAuth is not configured on this server — use Connect via local gh.")
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
     if let Some(msg) = remote_auth_messages(s, k, "settings-remote") {
         body = body.child(msg);
     }

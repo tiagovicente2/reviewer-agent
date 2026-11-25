@@ -335,6 +335,9 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .key("workspace-tabs");
 
     let mut meta_row = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .gap(8.0)
         .center_y()
         .flex_wrap()
@@ -421,6 +424,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(
             row()
                 .w_full()
+                .flex_wrap()
                 .center_y()
                 .justify_between()
                 .gap(8.0)

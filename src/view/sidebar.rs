@@ -518,7 +518,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
             sb = sb.child(err_box);
         } else {
             let empty_msg = if !s.auth.authenticated {
-                "Sign in with GitHub CLI (`gh auth login`) to load review requests."
+                "Sign in with GitHub CLI (gh auth login) to load review requests."
             } else {
                 "No pull requests match the current filter."
             };

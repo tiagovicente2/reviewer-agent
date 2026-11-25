@@ -6,8 +6,8 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::model::{
-    FollowUpOrigin, FollowUpRole, FollowUpTarget, RemoteReviewStatus, ReviewContextMode,
-    ReviewFinding, ReviewSeverity, ReviewSubmitEvent,
+    FollowUpOrigin, FollowUpRole, FollowUpTarget, RemoteReviewStatus, ReviewFinding,
+    ReviewSeverity, ReviewSubmitEvent,
 };
 use crate::policy::{
     get_review_submission_policy, is_publishable_finding, ReviewSubmissionPolicyInput,
@@ -245,49 +245,51 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
     }
 
     // 2. Verdict & Summary Card
-    let mut summary_badges = row()
+    let mut top_pills = row()
         .gap(8.0)
         .center_y()
         .flex_wrap()
         .child(verdict_pill(k, review.verdict_recommendation))
-        .child(severity_pill(k, review.severity))
-        .child(
-            Badge::new(review.model_label.clone())
-                .variant(BadgeVariant::Subtle)
-                .build(k),
-        );
-    if let Some(mode) = review.context_mode {
-        let variant = match mode {
-            ReviewContextMode::LocalWorktree => BadgeVariant::Accent,
-            ReviewContextMode::CachedCloneWorktree => BadgeVariant::Subtle,
-            ReviewContextMode::DiffOnly => BadgeVariant::Neutral,
-        };
-        summary_badges = summary_badges.child(
-            Badge::new(mode.label())
-                .variant(variant)
-                .build(k)
-                .key("review-context-mode-badge"),
-        );
-    }
+        .child(severity_pill(k, review.severity));
     if let Some(remote_pill) = remote_review_pill(k, s.active_pr_remote_status) {
-        summary_badges = summary_badges.child(remote_pill.key("review-remote-status-badge"));
+        top_pills = top_pills.child(remote_pill.key("review-remote-status-badge"));
+    }
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if !review.model_label.trim().is_empty() {
+        meta_parts.push(review.model_label.clone());
+    }
+    if let Some(mode) = review.context_mode {
+        meta_parts.push(mode.label().to_string());
     }
     if s.active_pr_has_remote_session {
-        summary_badges = summary_badges.child(
-            Badge::new("Remote Session")
-                .variant(BadgeVariant::Subtle)
-                .build(k)
-                .key("review-remote-session-badge"),
+        meta_parts.push("Remote session".to_string());
+    }
+
+    let mut summary_meta_row = row().w_full().gap(8.0).center_y().flex_wrap();
+    if !meta_parts.is_empty() {
+        summary_meta_row = summary_meta_row.child(
+            text(meta_parts.join(" · "))
+                .font(k.ty.small)
+                .color(c.text_muted),
         );
     }
-    summary_badges = summary_badges.child(
-        text(format!(
-            "SHA {}",
-            &review.reviewed_head_sha[..review.reviewed_head_sha.len().min(7)]
-        ))
-        .font(mono_small(k))
-        .color(c.text_faint),
-    );
+    if !review.reviewed_head_sha.is_empty() {
+        if !meta_parts.is_empty() {
+            summary_meta_row = summary_meta_row.child(
+                text("·").font(k.ty.small).color(c.text_faint),
+            );
+        }
+        summary_meta_row = summary_meta_row.child(
+            text(format!(
+                "SHA {}",
+                &review.reviewed_head_sha[..review.reviewed_head_sha.len().min(7)]
+            ))
+            .font(mono_small(k))
+            .color(c.text_faint)
+            .key("review-context-mode-badge"),
+        );
+    }
 
     let mut summary_actions = row().gap(6.0).center_y().flex_wrap().child(
         Button::new("Export .md")
@@ -311,7 +313,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         );
     }
     summary_actions = summary_actions.child(
-        Button::new("Regenerate")
+        Button::new("Run Locally")
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Small)
             .icon(&icons::REFRESH)
@@ -327,7 +329,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         .key("review-verdict-card")
         .w_full()
         .padding(16.0)
-        .gap(12.0)
+        .gap(10.0)
         .radius(k.radius.md)
         .fill(c.layer_01)
         .border(1.0, c.border_base)
@@ -338,9 +340,10 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .justify_between()
                 .flex_wrap()
                 .gap(8.0)
-                .child(summary_badges)
+                .child(top_pills)
                 .child(summary_actions),
         )
+        .child(summary_meta_row)
         .child(
             text(review.summary.clone())
                 .font(k.ty.body)
@@ -632,7 +635,7 @@ fn render_followup_card(s: &AppState, k: &Kit) -> El {
         }
         FollowUpTarget::LocalFork => {
             if s.active_pr_has_remote_session {
-                "Downloads the remote .jsonl session and runs `pi --fork` locally inside a detached read-only worktree."
+                "Downloads the remote .jsonl session and runs pi --fork locally inside a detached read-only worktree."
             } else {
                 "Runs Pi locally inside a detached read-only worktree with full access to your local repository files."
             }

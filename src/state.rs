@@ -2535,7 +2535,7 @@ impl AppState {
                 id: CodeAgent::Codex,
                 installed: true,
                 ready: false,
-                reason: Some("Set OPENAI_API_KEY or run `codex login`.".into()),
+                reason: Some("Set OPENAI_API_KEY or run codex login.".into()),
             },
         ];
         self.models = list_available_models(self.settings.code_agent).models;
@@ -2921,11 +2921,37 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
                 self.screen = Screen::Onboarding;
                 self.onboarding_step = 0;
                 // First run: server reachable (OAuth ready) but not signed in yet.
+                self.settings.remote_enabled = true;
                 self.settings.remote_session_token = None;
                 self.settings.remote_github_login = None;
                 self.remote_connection = RemoteConnectionState::Disconnected;
                 self.remote_me = None;
                 self.remote_inbox_by_key.clear();
+            }
+            "onboarding-connect" => {
+                self.screen = Screen::Onboarding;
+                self.onboarding_step = 1;
+                self.settings.remote_enabled = true;
+                self.settings.remote_session_token = None;
+                self.settings.remote_github_login = None;
+                self.remote_connection = RemoteConnectionState::Disconnected;
+                self.remote_me = None;
+                self.remote_inbox_by_key.clear();
+            }
+            "onboarding-local" => {
+                self.screen = Screen::Onboarding;
+                self.onboarding_step = 1;
+                self.settings.remote_enabled = false;
+                self.settings.remote_session_token = None;
+                self.settings.remote_github_login = None;
+                self.remote_connection = RemoteConnectionState::Disconnected;
+                self.remote_health = None;
+                self.remote_me = None;
+                self.remote_inbox_by_key.clear();
+            }
+            "onboarding-summary" => {
+                self.screen = Screen::Onboarding;
+                self.onboarding_step = 3;
             }
             "toasts" => {
                 self.seed_demo_toast_stack(false);
@@ -3530,6 +3556,25 @@ impl AppState {
             tx,
         );
         self.refresh_inbox();
+    }
+
+    /// Opens the setup wizard from anywhere (e.g., Settings) at step 0.
+    pub fn open_onboarding(&mut self) {
+        self.onboarding_step = 0;
+        self.screen = Screen::Onboarding;
+    }
+
+    /// Updates the onboarding workflow choice without firing redundant inbox refreshes.
+    pub fn set_onboarding_remote_mode(&mut self, enabled: bool) {
+        if self.settings.remote_enabled == enabled {
+            return;
+        }
+        self.settings.remote_enabled = enabled;
+        self.save_settings_quietly("Select onboarding mode");
+        if !enabled {
+            self.stop_remote_sse();
+            self.clear_remote_session_state();
+        }
     }
 
     /// Turns the remote integration on/off without discarding the session.

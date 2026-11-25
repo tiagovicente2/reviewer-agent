@@ -77,7 +77,7 @@ pub fn check_agent(agent: CodeAgent) -> AgentAvailability {
                 reason: if ready {
                     None
                 } else {
-                    Some("No credentials found in `~/.pi/agent/auth.json`.".to_string())
+                    Some("No credentials found in ~/.pi/agent/auth.json.".to_string())
                 },
             }
         }
@@ -98,7 +98,7 @@ pub fn check_agent(agent: CodeAgent) -> AgentAvailability {
                 reason: if ready {
                     None
                 } else {
-                    Some("Run `claude login` or set `ANTHROPIC_API_KEY`.".to_string())
+                    Some("Run claude login or set ANTHROPIC_API_KEY.".to_string())
                 },
             }
         }
@@ -122,7 +122,7 @@ pub fn check_agent(agent: CodeAgent) -> AgentAvailability {
                 reason: if ready {
                     None
                 } else {
-                    Some("Configure OpenCode credentials (`opencode auth`).".to_string())
+                    Some("Configure OpenCode credentials (opencode auth).".to_string())
                 },
             }
         }
@@ -139,7 +139,7 @@ pub fn check_agent(agent: CodeAgent) -> AgentAvailability {
                 reason: if ready {
                     None
                 } else {
-                    Some("Run `codex login` or set `OPENAI_API_KEY`.".to_string())
+                    Some("Run codex login or set OPENAI_API_KEY.".to_string())
                 },
             }
         }

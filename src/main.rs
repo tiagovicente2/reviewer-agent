@@ -28,6 +28,9 @@ const SCENES: &[SceneDef] = &[
     ("loading", |s| s.load_demo_scene("loading")),
     ("settings", |s| s.load_demo_scene("settings")),
     ("onboarding", |s| s.load_demo_scene("onboarding")),
+    ("onboarding-connect", |s| s.load_demo_scene("onboarding-connect")),
+    ("onboarding-local", |s| s.load_demo_scene("onboarding-local")),
+    ("onboarding-summary", |s| s.load_demo_scene("onboarding-summary")),
     ("toasts", |s| s.load_demo_scene("toasts")),
     ("toasts-expanded", |s| s.load_demo_scene("toasts-expanded")),
 ];
@@ -195,7 +198,9 @@ mod tests {
             rt.frame(1.0 / 60.0);
             let probe = match scene_name {
                 "settings" => "settings-save-btn",
-                "onboarding" => "onboarding-card",
+                "onboarding" | "onboarding-connect" | "onboarding-local" | "onboarding-summary" => {
+                    "onboarding-card"
+                }
                 "review" => "review-submit-card",
                 "modal" => "modal-confirm-submit",
                 "generating" => "activity-drawer",
@@ -208,7 +213,13 @@ mod tests {
                 "scene `{scene_name}` did not render `{probe}`"
             );
             match scene_name {
-                "onboarding" => assert!(rt.find("onboarding-remote-card").is_some()),
+                "onboarding" => {
+                    assert!(rt.find("onboarding-mode-remote").is_some());
+                    assert!(rt.find("onboarding-mode-local").is_some());
+                }
+                "onboarding-connect" => assert!(rt.find("onboarding-remote-card").is_some()),
+                "onboarding-local" => assert!(rt.find("onboarding-local-gh-card").is_some()),
+                "onboarding-summary" => assert!(rt.find("onboarding-summary-card").is_some()),
                 "settings" => assert!(rt.find("remote-server-card").is_some()),
                 "review" => assert!(rt.find("review-followup-card").is_some()),
                 _ => {}
