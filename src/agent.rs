@@ -872,6 +872,13 @@ where
         res.stdout.clone()
     };
 
+    if is_incomplete_ndjson_stream(&final_raw) {
+        return Err(format!(
+            "`{}` exited before completing the review (no summary or findings emitted).",
+            agent.label()
+        ));
+    }
+
     let model_label = match model {
         Some(m) => format!("{} ({m})", agent.label()),
         None => agent.label().to_string(),
@@ -1824,6 +1831,26 @@ pub fn parse_generated_review(
     }
 }
 
+fn is_incomplete_ndjson_stream(raw_output: &str) -> bool {
+    let mut saw_progress = false;
+    let mut saw_result = false;
+    for line in raw_output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        match val.get("type").and_then(|t| t.as_str()) {
+            Some("thinking" | "thought" | "progress" | "check") => saw_progress = true,
+            Some("finding" | "inline_comment" | "summary" | "done") => saw_result = true,
+            _ => {}
+        }
+    }
+    saw_progress && !saw_result
+}
+
 fn assemble_from_ndjson_events(
     raw_output: &str,
     model_label: &str,
@@ -1834,7 +1861,7 @@ fn assemble_from_ndjson_events(
     let mut findings = Vec::new();
     let mut explicit_inline_comments = Vec::new();
     let mut summary_val: Option<Value> = None;
-    let mut event_count = 0usize;
+    let mut has_result = false;
 
     for line in raw_output.lines() {
         let trimmed = line.trim();
@@ -1848,32 +1875,32 @@ fn assemble_from_ndjson_events(
             continue;
         };
         match ev_type {
-            "thinking" | "thought" | "progress" | "check" | "done" => {
-                event_count += 1;
+            "done" => {
+                has_result = true;
             }
             "finding" => {
-                event_count += 1;
+                has_result = true;
                 let payload = val.get("finding").unwrap_or(&val);
                 if let Some(f) = parse_finding_value(payload, findings.len() + 1) {
                     findings.push(f);
                 }
             }
             "inline_comment" => {
-                event_count += 1;
+                has_result = true;
                 let payload = val.get("comment").unwrap_or(&val);
                 if let Some(c) = parse_inline_comment_value(payload) {
                     explicit_inline_comments.push(c);
                 }
             }
             "summary" => {
-                event_count += 1;
+                has_result = true;
                 summary_val = Some(val);
             }
             _ => {}
         }
     }
 
-    if event_count == 0 {
+    if !has_result {
         return None;
     }
 

@@ -53,8 +53,8 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Stage release bundle (Unix)
-        if: matrix.archive == 'tar.gz'
+      - name: Stage release bundle (Linux)
+        if: matrix.artifact == 'linux-x64'
         shell: bash
         run: |
           set -euo pipefail
@@ -64,6 +64,41 @@ jobs:
           chmod +x "$stage/reviewer-agent"
           cp assets/icon.png "$stage/icon.png"
           cp assets/icon*.png "$stage/assets/"
+          tar -czf "reviewer-agent-${{ matrix.artifact }}.tar.gz" -C dist "reviewer-agent-${{ matrix.artifact }}"
+
+      - name: Stage release bundle (macOS)
+        if: matrix.artifact == 'macos-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="dist/reviewer-agent-${{ matrix.artifact }}"
+          app="$stage/Reviewer Agent.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$stage/assets"
+          cp target/release/reviewer-agent "$app/Contents/MacOS/reviewer-agent"
+          chmod +x "$app/Contents/MacOS/reviewer-agent"
+          cp target/release/reviewer-agent "$stage/reviewer-agent"
+          chmod +x "$stage/reviewer-agent"
+          cp assets/icon.png "$stage/icon.png"
+          cp assets/icon*.png "$stage/assets/"
+          iconutil -c icns icon.iconset -o "$app/Contents/Resources/icon.icns"
+          version="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Reviewer Agent</string>
+            <key>CFBundleDisplayName</key><string>Reviewer Agent</string>
+            <key>CFBundleIdentifier</key><string>dev.local.reviewer-agent</string>
+            <key>CFBundleVersion</key><string>${version}</string>
+            <key>CFBundleShortVersionString</key><string>${version}</string>
+            <key>CFBundleExecutable</key><string>reviewer-agent</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleIconFile</key><string>icon.icns</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
           tar -czf "reviewer-agent-${{ matrix.artifact }}.tar.gz" -C dist "reviewer-agent-${{ matrix.artifact }}"
 
       - name: Stage release bundle (Windows)

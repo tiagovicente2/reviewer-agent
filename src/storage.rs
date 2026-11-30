@@ -1241,8 +1241,17 @@ fn append_exported_finding(
         }
     }
     lines.push(String::new());
-    lines.push(sanitize_review_text(&finding.body));
+    let body_clean = sanitize_review_text(&finding.body);
+    lines.push(body_clean.clone());
     lines.push(String::new());
+
+    let comment_clean = sanitize_review_text(finding.comment_body());
+    if !comment_clean.is_empty() && comment_clean != body_clean {
+        lines.push("**GitHub comment:**".to_string());
+        lines.push(String::new());
+        lines.push(comment_clean);
+        lines.push(String::new());
+    }
 
     if let Some(fix) = finding
         .fix_suggestion

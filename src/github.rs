@@ -1059,6 +1059,10 @@ query PullRequestFullDetails($owner: String!, $name: String!, $number: Int!) {
       deletions
       reviewDecision
       files(first: 100) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
         nodes {
           path
           additions
@@ -1137,7 +1141,112 @@ query PullRequestFullDetails($owner: String!, $name: String!, $number: Int!) {
         return Err(first_non_empty(&res.stderr, &res.stdout));
     }
 
-    parse_pull_request_details_graphql(repo, pull_request_number, &res.stdout)
+    let mut details = parse_pull_request_details_graphql(repo, pull_request_number, &res.stdout)?;
+
+    // Paginate remaining changed files for large PRs (>100 files) so publication validation
+    // sees every modified file in the pull request.
+    let mut cursor = extract_files_next_cursor(&res.stdout);
+    let mut pages = 0usize;
+    while let Some(after) = cursor.take() {
+        if pages >= 30 || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            break;
+        }
+        pages += 1;
+        let files_query = r#"
+query($owner: String!, $name: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      files(first: 100, after: $after) {
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+        nodes {
+          path
+          additions
+          deletions
+        }
+      }
+    }
+  }
+}
+"#;
+        let page_res = run_command_cancellable(
+            "gh",
+            &[
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={files_query}"),
+                "-f",
+                &format!("owner={owner}"),
+                "-f",
+                &format!("name={name}"),
+                "-F",
+                &num_arg,
+                "-f",
+                &format!("after={after}"),
+            ],
+            None,
+            GH_ENV,
+            Duration::from_secs(20),
+            cancel,
+        )?;
+        if !page_res.is_success() {
+            break;
+        }
+        if let Ok(root) = serde_json::from_str::<Value>(&page_res.stdout)
+            && let Some(files_conn) = root
+                .get("data")
+                .and_then(|d| d.get("repository"))
+                .and_then(|r| r.get("pullRequest"))
+                .and_then(|p| p.get("files"))
+        {
+            if let Some(nodes) = files_conn.get("nodes").and_then(|n| n.as_array()) {
+                for f in nodes {
+                    let path = f
+                        .get("path")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if path.is_empty() || details.files.iter().any(|e| e.path == path) {
+                        continue;
+                    }
+                    details.files.push(ChangedFile {
+                        path,
+                        additions: f.get("additions").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                        deletions: f.get("deletions").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    });
+                }
+            }
+            cursor = extract_files_next_cursor_from_conn(files_conn);
+        }
+    }
+
+    Ok(details)
+}
+
+fn extract_files_next_cursor(raw_json: &str) -> Option<String> {
+    let root: Value = serde_json::from_str(raw_json).ok()?;
+    let conn = root
+        .get("data")?
+        .get("repository")?
+        .get("pullRequest")?
+        .get("files")?;
+    extract_files_next_cursor_from_conn(conn)
+}
+
+fn extract_files_next_cursor_from_conn(conn: &Value) -> Option<String> {
+    let page_info = conn.get("pageInfo")?;
+    if page_info.get("hasNextPage").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    page_info
+        .get("endCursor")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 pub fn parse_pull_request_details_graphql(

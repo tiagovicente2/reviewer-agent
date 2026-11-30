@@ -221,7 +221,9 @@ pub enum BackgroundMsg {
     },
     FindingPublished {
         key: String,
+        head_sha: String,
         finding_id: String,
+        review_snapshot: GeneratedReview,
         result: Result<ReviewFindingPublication, String>,
     },
     InlineCommentPublished {
@@ -233,7 +235,9 @@ pub enum BackgroundMsg {
     },
     ReviewSubmitted {
         key: String,
+        head_sha: String,
         event: ReviewSubmitEvent,
+        review_snapshot: Option<GeneratedReview>,
         result: Result<SubmitReviewOutcome, String>,
     },
     ImageLoaded {
@@ -257,7 +261,10 @@ pub enum BackgroundMsg {
         base_url: String,
         result: Result<RemoteTokenLoginResponse, String>,
     },
-    RemoteMeLoaded(Result<RemoteMeResponse, RemoteError>),
+    RemoteMeLoaded {
+        generation: u64,
+        result: Result<RemoteMeResponse, RemoteError>,
+    },
     RemoteSseStatus {
         generation: u64,
         status: RemoteStreamStatus,
@@ -267,15 +274,18 @@ pub enum BackgroundMsg {
         event: RemoteServerEvent,
     },
     RemoteInboxLoaded {
+        generation: u64,
         quiet: bool,
         result: Result<Vec<RemoteInboxItem>, RemoteError>,
     },
     RemotePrBundleLoaded {
+        generation: u64,
         repo: String,
         number: u64,
         result: Result<RemotePrBundle, RemoteError>,
     },
     RemoteActionDone {
+        generation: u64,
         action: RemoteAction,
         result: Result<String, RemoteError>,
     },
@@ -841,10 +851,15 @@ impl AppState {
             return;
         }
         if let Some(client) = self.remote_client() {
+            let generation = self.remote_sse_generation;
             self.spawn_bg(move |tx, waker| {
                 let result = client.fetch_inbox();
                 let failed = result.is_err();
-                let _ = tx.send(BackgroundMsg::RemoteInboxLoaded { quiet, result });
+                let _ = tx.send(BackgroundMsg::RemoteInboxLoaded {
+                    generation,
+                    quiet,
+                    result,
+                });
                 if let Some(w) = &waker {
                     w();
                 }
@@ -1226,15 +1241,38 @@ impl AppState {
             finding_mut.suggested_comment_body = Some(trimmed.clone());
         }
         let finding = finding_mut.clone();
+        let reviewed_sha = review.reviewed_head_sha.trim().to_string();
+        let review_snapshot = review.clone();
         self.publishing_finding_ids.push(finding.id.clone());
         let key = details.pr_key();
+        let head_sha = if reviewed_sha.is_empty() {
+            details.head_sha.clone()
+        } else {
+            reviewed_sha.clone()
+        };
         let f_id = finding.id.clone();
 
         self.spawn_bg(move |tx, waker| {
-            let result = publish_finding(&details, &finding, custom_trimmed.as_deref());
+            let result = if !reviewed_sha.is_empty()
+                && !details.head_sha.trim().is_empty()
+                && reviewed_sha != details.head_sha.trim()
+            {
+                Err(
+                    "This review was generated for an older commit. Regenerate the review for the latest commit before publishing."
+                        .to_string(),
+                )
+            } else {
+                let mut publish_details = details;
+                if !reviewed_sha.is_empty() {
+                    publish_details.head_sha = reviewed_sha;
+                }
+                publish_finding(&publish_details, &finding, custom_trimmed.as_deref())
+            };
             let _ = tx.send(BackgroundMsg::FindingPublished {
                 key,
+                head_sha,
                 finding_id: f_id,
+                review_snapshot,
                 result,
             });
             if let Some(w) = waker {
@@ -1293,13 +1331,18 @@ impl AppState {
         let Some(details) = self.active_pr.clone() else {
             return;
         };
-        let findings = self
-            .active_review
+        let review_snapshot = self.active_review.clone();
+        let findings = review_snapshot
             .as_ref()
             .map(|r| r.findings.clone())
             .unwrap_or_default();
         let body_text = self.review_body_edit.text.trim().to_string();
         let key = details.pr_key();
+        let head_sha = review_snapshot
+            .as_ref()
+            .map(|r| r.reviewed_head_sha.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| details.head_sha.clone());
         self.submitting_review = true;
         self.modal = ActiveModal::None;
 
@@ -1310,7 +1353,13 @@ impl AppState {
                 Some(body_text.as_str())
             };
             let result = submit_review(&details, event, body_opt, &findings);
-            let _ = tx.send(BackgroundMsg::ReviewSubmitted { key, event, result });
+            let _ = tx.send(BackgroundMsg::ReviewSubmitted {
+                key,
+                head_sha,
+                event,
+                review_snapshot,
+                result,
+            });
             if let Some(w) = waker {
                 w();
             }
@@ -1583,42 +1632,61 @@ impl AppState {
                 }
                 BackgroundMsg::FindingPublished {
                     key,
+                    head_sha,
                     finding_id,
+                    mut review_snapshot,
                     result,
                 } => {
                     self.publishing_finding_ids.retain(|id| id != &finding_id);
                     changed = true;
                     match result {
                         Ok(pub_state) => {
-                            if self
+                            if let Some(f) =
+                                review_snapshot.findings.iter_mut().find(|f| f.id == finding_id)
+                            {
+                                f.publication = Some(pub_state.clone());
+                            }
+                            if !self.is_headless_scene
+                                && let Some((repo, number)) = split_pr_key(&key)
+                                && !head_sha.is_empty()
+                            {
+                                let _ = ReviewStore::default().save_generated_review(
+                                    &repo,
+                                    number,
+                                    &head_sha,
+                                    &review_snapshot,
+                                );
+                            }
+                            let is_active = self
                                 .active_pr
                                 .as_ref()
-                                .is_some_and(|p| p.pr_key() == key)
-                                && let Some(review) = &mut self.active_review
-                                && let Some(f) =
-                                    review.findings.iter_mut().find(|f| f.id == finding_id)
-                            {
-                                f.publication = Some(pub_state);
+                                .is_some_and(|p| p.pr_key() == key);
+                            if is_active {
+                                if let Some(review) = &mut self.active_review
+                                    && let Some(f) =
+                                        review.findings.iter_mut().find(|f| f.id == finding_id)
+                                {
+                                    f.publication = Some(pub_state);
+                                }
+                                if matches!(
+                                    &self.inline_composer,
+                                    Some(InlineComposerTarget::EditFinding { finding_id: id }) if id == &finding_id
+                                ) {
+                                    self.inline_composer = None;
+                                }
+                                if matches!(
+                                    &self.review_finding_edit,
+                                    Some((id, _)) if id == &finding_id
+                                ) {
+                                    self.review_finding_edit = None;
+                                }
+                                self.recompute_finding_indices();
+                                self.rebuild_diff_annotations();
                             }
-                            self.save_active_review_for_key(&key);
-                            if matches!(
-                                &self.inline_composer,
-                                Some(InlineComposerTarget::EditFinding { finding_id: id }) if id == &finding_id
-                            ) {
-                                self.inline_composer = None;
-                            }
-                            if matches!(
-                                &self.review_finding_edit,
-                                Some((id, _)) if id == &finding_id
-                            ) {
-                                self.review_finding_edit = None;
-                            }
-                            self.recompute_finding_indices();
-                            self.rebuild_diff_annotations();
                             self.push_toast(
                                 Tone::Success,
                                 "Inline comment published",
-                                Some("Posted comment to GitHub pull request.".into()),
+                                Some(format!("Posted comment to {key} on GitHub.")),
                                 tx,
                             );
                         }
@@ -1687,40 +1755,77 @@ impl AppState {
                         }
                     }
                 }
-                BackgroundMsg::ReviewSubmitted { key, event, result } => {
+                BackgroundMsg::ReviewSubmitted {
+                    key,
+                    head_sha,
+                    event,
+                    mut review_snapshot,
+                    result,
+                } => {
                     self.submitting_review = false;
                     changed = true;
                     match result {
                         Ok(outcome) => {
-                            if let Some(review) = &mut self.active_review {
-                                for (f_id, pub_info) in outcome.newly_published {
+                            if let Some(snapshot) = &mut review_snapshot {
+                                for (f_id, pub_info) in &outcome.newly_published {
                                     if let Some(f) =
-                                        review.findings.iter_mut().find(|f| f.id == f_id)
+                                        snapshot.findings.iter_mut().find(|f| f.id == *f_id)
                                     {
-                                        f.publication = Some(pub_info);
+                                        f.publication = Some(pub_info.clone());
                                     }
                                 }
-                            }
-                            if let Some(mut refreshed) = outcome.refreshed_details {
-                                if let Some(review) = &mut self.active_review {
-                                    review.findings = reconcile_published_findings(
-                                        &review.findings,
+                                if let Some(refreshed) = &outcome.refreshed_details {
+                                    snapshot.findings = reconcile_published_findings(
+                                        &snapshot.findings,
                                         &refreshed.review_threads,
                                     );
                                 }
-                                let current_review = self.active_review.clone();
-                                if refreshed.pr_key() == key {
-                                    if refreshed.diff.is_empty()
-                                        && let Some(prev) = &self.active_pr
-                                    {
-                                        refreshed.diff = prev.diff.clone();
-                                    }
-                                    self.apply_loaded_pr(refreshed, current_review);
+                                if !self.is_headless_scene
+                                    && let Some((repo, number)) = split_pr_key(&key)
+                                    && !head_sha.is_empty()
+                                {
+                                    let _ = ReviewStore::default().save_generated_review(
+                                        &repo,
+                                        number,
+                                        &head_sha,
+                                        snapshot,
+                                    );
                                 }
                             }
-                            self.save_active_review_for_key(&key);
-                            self.recompute_finding_indices();
-                            self.rebuild_diff_annotations();
+                            let is_active = self
+                                .active_pr
+                                .as_ref()
+                                .is_some_and(|p| p.pr_key() == key);
+                            if is_active {
+                                if let Some(review) = &mut self.active_review {
+                                    for (f_id, pub_info) in outcome.newly_published {
+                                        if let Some(f) =
+                                            review.findings.iter_mut().find(|f| f.id == f_id)
+                                        {
+                                            f.publication = Some(pub_info);
+                                        }
+                                    }
+                                }
+                                if let Some(mut refreshed) = outcome.refreshed_details {
+                                    if let Some(review) = &mut self.active_review {
+                                        review.findings = reconcile_published_findings(
+                                            &review.findings,
+                                            &refreshed.review_threads,
+                                        );
+                                    }
+                                    let current_review = self.active_review.clone();
+                                    if refreshed.pr_key() == key {
+                                        if refreshed.diff.is_empty()
+                                            && let Some(prev) = &self.active_pr
+                                        {
+                                            refreshed.diff = prev.diff.clone();
+                                        }
+                                        self.apply_loaded_pr(refreshed, current_review);
+                                    }
+                                }
+                                self.recompute_finding_indices();
+                                self.rebuild_diff_annotations();
+                            }
                             self.push_toast(
                                 Tone::Success,
                                 format!("Submitted `{}` review", event.label()),
@@ -3222,8 +3327,12 @@ pub fn merge_remote_review(
             }
             for finding in &mut remote.findings {
                 if finding.publication.is_none()
-                    && let Some(prev) = local.findings.iter().find(|f| f.id == finding.id)
-                    && prev.publication.is_some()
+                    && let Some(prev) = local.findings.iter().find(|f| {
+                        f.publication.is_some()
+                            && f.file_path.trim().eq_ignore_ascii_case(finding.file_path.trim())
+                            && f.target_line() == finding.target_line()
+                            && f.comment_body().trim() == finding.comment_body().trim()
+                    })
                 {
                     finding.publication = prev.publication.clone();
                 }
@@ -3419,13 +3528,17 @@ impl AppState {
         let Some(client) = self.remote_client() else {
             return;
         };
+        let generation = self.remote_sse_generation;
         self.spawn_bg(move |tx, waker| {
-            let _ = tx.send(BackgroundMsg::RemoteMeLoaded(client.fetch_me()));
+            let _ = tx.send(BackgroundMsg::RemoteMeLoaded {
+                generation,
+                result: client.fetch_me(),
+            });
             wake(&waker);
         });
     }
 
-    fn sync_remote_preferences(&mut self) {
+    pub fn sync_remote_preferences(&mut self) {
         if self.is_headless_scene {
             return;
         }
@@ -3442,10 +3555,16 @@ impl AppState {
         let Some(client) = self.remote_client() else {
             return;
         };
+        let generation = self.remote_sse_generation;
         let repo = repo.to_string();
         self.spawn_bg(move |tx, waker| {
             let result = client.fetch_pr_bundle(&repo, number);
-            let _ = tx.send(BackgroundMsg::RemotePrBundleLoaded { repo, number, result });
+            let _ = tx.send(BackgroundMsg::RemotePrBundleLoaded {
+                generation,
+                repo,
+                number,
+                result,
+            });
             wake(&waker);
         });
     }
@@ -3837,9 +3956,11 @@ impl AppState {
             self.push_toast(Tone::Warning, "Remote reviewer not connected", None, tx);
             return;
         };
+        let generation = self.remote_sse_generation;
         self.spawn_bg(move |tx, waker| {
             let result = client.trigger_sync().map(|r| r.status);
             let _ = tx.send(BackgroundMsg::RemoteActionDone {
+                generation,
                 action: RemoteAction::Sync,
                 result,
             });
@@ -3868,9 +3989,11 @@ impl AppState {
             item.review_status = RemoteReviewStatus::Queued;
             item.review_error = None;
         }
+        let generation = self.remote_sse_generation;
         self.spawn_bg(move |tx, waker| {
             let result = client.trigger_rereview(&repo, number).map(|r| r.status);
             let _ = tx.send(BackgroundMsg::RemoteActionDone {
+                generation,
                 action: RemoteAction::ReReview { key },
                 result,
             });
@@ -4334,10 +4457,15 @@ impl AppState {
                     }
                 }
             }
-            BackgroundMsg::RemoteMeLoaded(result) => match result {
-                Ok(me) => self.remote_me = Some(me),
-                Err(err) => self.report_remote_error("Remote profile", &err, tx, false),
-            },
+            BackgroundMsg::RemoteMeLoaded { generation, result } => {
+                if generation != self.remote_sse_generation {
+                    return false;
+                }
+                match result {
+                    Ok(me) => self.remote_me = Some(me),
+                    Err(err) => self.report_remote_error("Remote profile", &err, tx, false),
+                }
+            }
             BackgroundMsg::RemoteSseStatus { generation, status } => {
                 if generation != self.remote_sse_generation {
                     return false;
@@ -4376,30 +4504,43 @@ impl AppState {
                 }
                 return self.handle_remote_event(event, tx);
             }
-            BackgroundMsg::RemoteInboxLoaded { quiet, result } => match result {
-                Ok(items) => {
-                    let list: Vec<GitHubPullRequestSummary> =
-                        items.iter().map(|i| i.summary.clone()).collect();
-                    self.remote_inbox_by_key = items
-                        .into_iter()
-                        .map(|i| (normalized_pr_key(&i.key()), i))
-                        .collect();
-                    self.inbox_loading = false;
-                    self.apply_inbox_list(list);
+            BackgroundMsg::RemoteInboxLoaded {
+                generation,
+                quiet,
+                result,
+            } => {
+                if generation != self.remote_sse_generation {
+                    return false;
                 }
-                Err(err) => {
-                    if !quiet {
-                        // The local `gh` fallback result follows as `InboxLoaded`.
-                        self.remote_inbox_by_key.clear();
+                match result {
+                    Ok(items) => {
+                        let list: Vec<GitHubPullRequestSummary> =
+                            items.iter().map(|i| i.summary.clone()).collect();
+                        self.remote_inbox_by_key = items
+                            .into_iter()
+                            .map(|i| (normalized_pr_key(&i.key()), i))
+                            .collect();
+                        self.inbox_loading = false;
+                        self.apply_inbox_list(list);
                     }
-                    self.report_remote_error("Remote inbox", &err, tx, false);
+                    Err(err) => {
+                        if !quiet {
+                            // The local `gh` fallback result follows as `InboxLoaded`.
+                            self.remote_inbox_by_key.clear();
+                        }
+                        self.report_remote_error("Remote inbox", &err, tx, false);
+                    }
                 }
-            },
+            }
             BackgroundMsg::RemotePrBundleLoaded {
+                generation,
                 repo,
                 number,
                 result,
             } => {
+                if generation != self.remote_sse_generation {
+                    return false;
+                }
                 let target_key = format!("{repo}#{number}");
                 if !pr_key_eq(self.selected_pr_key.as_deref(), Some(&target_key)) {
                     return false;
@@ -4415,25 +4556,34 @@ impl AppState {
                     }
                 }
             }
-            BackgroundMsg::RemoteActionDone { action, result } => match (action, result) {
-                (RemoteAction::Sync, Ok(_)) => {
-                    self.push_toast(Tone::Info, "Remote inbox sync started", None, tx);
+            BackgroundMsg::RemoteActionDone {
+                generation,
+                action,
+                result,
+            } => {
+                if generation != self.remote_sse_generation {
+                    return false;
                 }
-                (RemoteAction::ReReview { key }, Ok(_)) => {
-                    self.push_toast(Tone::Info, "Remote re-review queued", Some(key), tx);
-                }
-                (RemoteAction::Sync, Err(err)) => {
-                    self.report_remote_error("Remote sync failed", &err, tx, true);
-                }
-                (RemoteAction::ReReview { key }, Err(err)) => {
-                    if pr_key_eq(self.selected_pr_key.as_deref(), Some(&key))
-                        && self.active_pr_remote_status == RemoteReviewStatus::Queued
-                    {
-                        self.active_pr_remote_status = RemoteReviewStatus::None;
+                match (action, result) {
+                    (RemoteAction::Sync, Ok(_)) => {
+                        self.push_toast(Tone::Info, "Remote inbox sync started", None, tx);
                     }
-                    self.report_remote_error("Remote re-review failed", &err, tx, true);
+                    (RemoteAction::ReReview { key }, Ok(_)) => {
+                        self.push_toast(Tone::Info, "Remote re-review queued", Some(key), tx);
+                    }
+                    (RemoteAction::Sync, Err(err)) => {
+                        self.report_remote_error("Remote sync failed", &err, tx, true);
+                    }
+                    (RemoteAction::ReReview { key }, Err(err)) => {
+                        if pr_key_eq(self.selected_pr_key.as_deref(), Some(&key))
+                            && self.active_pr_remote_status == RemoteReviewStatus::Queued
+                        {
+                            self.active_pr_remote_status = RemoteReviewStatus::None;
+                        }
+                        self.report_remote_error("Remote re-review failed", &err, tx, true);
+                    }
                 }
-            },
+            }
             BackgroundMsg::FollowUpAccepted {
                 key,
                 pending_id,
@@ -5072,6 +5222,7 @@ mod tests {
             has_session: true,
         };
         let _ = state.bg_tx.send(BackgroundMsg::RemotePrBundleLoaded {
+            generation: state.remote_sse_generation,
             repo: "o/r".into(),
             number: 7,
             result: Ok(bundle),

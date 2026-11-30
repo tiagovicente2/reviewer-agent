@@ -267,6 +267,7 @@ fn appearance_card(s: &AppState, k: &Kit) -> El {
                 .on_press(move |s: &mut AppState| {
                     s.settings.review_language = lang;
                     save_app_settings_async(s.settings.clone());
+                    s.sync_remote_preferences();
                 })
                 .child(
                     text(lang.label())
