@@ -1,4 +1,4 @@
-use rune::{col, el, icon, row, text, El, Tx};
+use rune::{col, el, icon, row, text, El, ScrollSpec, Tx};
 use rune_kit::shell::{self, Toolbar};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
@@ -6,9 +6,9 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::model::{TranscriptEntry, TranscriptKind};
+use crate::model::{RemoteReviewStatus, TranscriptEntry, TranscriptKind};
 use crate::state::{AppState, WorkspaceTab};
-use crate::view::{changes, mono_small, overview, review_tab, scroll_y, severity_pill, verdict_pill};
+use crate::view::{changes, mono_small, overview, review_tab, severity_pill, verdict_pill};
 
 pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
     let title = match (&s.active_pr, &s.selected_pr_key) {
@@ -491,14 +491,21 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                                 .key("instruction-select"),
                         );
                     }
-                    right_controls.child(
-                        Button::new(if s.activity_drawer_open {
-                            "Hide Transcript"
-                        } else if s.review_generating_key.is_some() {
-                            "Streaming..."
+                    let remote_reviewing =
+                        s.active_pr_remote_status == RemoteReviewStatus::Reviewing;
+                    let transcript_label = if s.activity_drawer_open {
+                        "Hide Transcript".to_string()
+                    } else if s.review_generating_key.is_some() || remote_reviewing {
+                        if s.review_transcript.is_empty() {
+                            "Streaming...".to_string()
                         } else {
-                            "Transcript"
-                        })
+                            format!("Streaming ({})", s.review_transcript.len())
+                        }
+                    } else {
+                        "Transcript".to_string()
+                    };
+                    right_controls.child(
+                        Button::new(transcript_label)
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .icon(&icons::TERMINAL)
@@ -611,11 +618,18 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 fn activity_drawer(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let is_generating = s.review_generating_key.is_some();
+    let remote_reviewing = s.active_pr_remote_status == RemoteReviewStatus::Reviewing;
+    let active_stream = is_generating || remote_reviewing;
     let status_text = if is_generating {
         format!(
             "Streaming review with {} ({} bytes received)...",
             s.settings.code_agent.label(),
             s.review_stream_bytes
+        )
+    } else if remote_reviewing {
+        format!(
+            "Remote server reviewing ({} steps)...",
+            s.review_transcript.len()
         )
     } else {
         format!(
@@ -636,7 +650,7 @@ fn activity_drawer(s: &AppState, k: &Kit) -> El {
             row()
                 .gap(8.0)
                 .center_y()
-                .child(icon(&icons::TERMINAL, 14.0).color(if is_generating {
+                .child(icon(&icons::TERMINAL, 14.0).color(if active_stream {
                     c.text_accent
                 } else {
                     c.icon_muted
@@ -688,7 +702,13 @@ fn activity_drawer(s: &AppState, k: &Kit) -> El {
         .fill(c.layer_01)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
         .child(header)
-        .child(scroll_y(list).grow(1.0).min_h(0.0))
+        .child(
+            col()
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(list)
+                .grow(1.0)
+                .min_h(0.0),
+        )
 }
 
 fn transcript_row(idx: usize, entry: &TranscriptEntry, k: &Kit) -> El {

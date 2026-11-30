@@ -22,7 +22,7 @@ use crate::model::{
     FollowUpMessage, FollowUpMode, RemoteFollowUpResponse, RemoteHealthResponse, RemoteInboxItem,
     RemoteInboxResponse, RemoteMeResponse, RemoteOAuthInitResponse, RemoteOAuthPollResponse,
     RemotePrBundle, RemoteReviewStatus, RemoteServerEvent, RemoteStatusResponse,
-    RemoteTokenLoginResponse, RemoteTranscriptEntry,
+    RemoteTokenLoginResponse, RemoteTranscriptEntry, ReviewLanguage,
 };
 use crate::storage::{cache_dir, write_atomic_private};
 
@@ -397,6 +397,15 @@ impl RemoteClient {
     /// `GET /api/v1/me`
     pub fn fetch_me(&self) -> RemoteResult<RemoteMeResponse> {
         self.get_json(&format!("{API_PREFIX}/me"), true)
+    }
+
+    /// `POST /api/v1/me/preferences` — syncs per-user review language to the server.
+    pub fn update_preferences(&self, review_language: ReviewLanguage) -> RemoteResult<Value> {
+        self.post_json(
+            &format!("{API_PREFIX}/me/preferences"),
+            Some(json!({ "reviewLanguage": review_language.as_str() })),
+            true,
+        )
     }
 
     /// `GET /api/v1/inbox`

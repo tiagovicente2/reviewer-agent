@@ -7,7 +7,7 @@ use rune_theme_opencode::icons;
 
 use crate::model::{
     FollowUpOrigin, FollowUpRole, FollowUpTarget, RemoteReviewStatus, ReviewFinding,
-    ReviewSeverity, ReviewSubmitEvent,
+    ReviewSeverity, ReviewSubmitEvent, TranscriptKind,
 };
 use crate::policy::{
     get_review_submission_policy, is_publishable_finding, ReviewSubmissionPolicyInput,
@@ -48,19 +48,123 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .color(c.text_base),
             )
             .child(
-                text(format!(
-                    "Active agent: {} · Language: {} · Codebase: {}",
-                    s.settings.code_agent.label(),
-                    s.settings.review_language.label(),
-                    if s.settings.enable_local_codebase {
-                        "Worktree"
+                text(if !is_generating && remote_busy {
+                    if s.active_pr_remote_status == RemoteReviewStatus::Queued {
+                        "Waiting for an available worker on the remote server".to_string()
                     } else {
-                        "Diff only"
+                        "Inspecting repository on remote pre-review server".to_string()
                     }
-                ))
+                } else {
+                    format!(
+                        "Active agent: {} · Language: {} · Codebase: {}",
+                        s.settings.code_agent.label(),
+                        s.settings.review_language.label(),
+                        if s.settings.enable_local_codebase {
+                            "Worktree"
+                        } else {
+                            "Diff only"
+                        }
+                    )
+                })
                 .font(k.ty.small)
                 .color(c.text_muted),
             );
+
+        if is_generating || remote_busy {
+            let total_steps = s.review_transcript.len();
+            let header_label = if is_generating && s.review_stream_bytes > 0 {
+                format!(
+                    "Live activity · {total_steps} step(s) · {} bytes",
+                    s.review_stream_bytes
+                )
+            } else if total_steps > 0 {
+                format!("Live activity · {total_steps} step(s)")
+            } else if s.active_pr_remote_status == RemoteReviewStatus::Queued && !is_generating {
+                "Waiting in server queue...".to_string()
+            } else {
+                "Starting review session...".to_string()
+            };
+
+            let mut progress_card = col()
+                .key("review-live-progress")
+                .w(520.0)
+                .padding(12.0)
+                .gap(8.0)
+                .radius(k.radius.md)
+                .fill(c.layer_01)
+                .border(1.0, c.border_weak)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            text(header_label)
+                                .font(k.ty.small_medium)
+                                .color(c.text_base),
+                        )
+                        .child(
+                            Button::new(if s.activity_drawer_open {
+                                "Hide log"
+                            } else {
+                                "Full log"
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| {
+                                s.activity_drawer_open = !s.activity_drawer_open;
+                            })
+                            .build(k)
+                            .key("empty-toggle-log-btn"),
+                        ),
+                );
+
+            if s.review_transcript.is_empty() {
+                progress_card = progress_card.child(
+                    text("Waiting for agent tool calls and analysis events...")
+                        .font(mono_small(k))
+                        .color(c.text_faint),
+                );
+            } else {
+                let start = s.review_transcript.len().saturating_sub(6);
+                let mut rows = col().w_full().gap(4.0);
+                for (offset, entry) in s.review_transcript[start..].iter().enumerate() {
+                    let (tag, tag_color) = match &entry.kind {
+                        TranscriptKind::Prompt => ("PROMPT", c.info.fg),
+                        TranscriptKind::Status => ("STATUS", c.text_muted),
+                        TranscriptKind::Thought => ("THINK", c.text_accent),
+                        TranscriptKind::Check { .. } => ("CHECK", c.success.fg),
+                        TranscriptKind::Finding { .. } => ("FINDING", c.warning.fg),
+                        TranscriptKind::Summary => ("SUMMARY", c.success.fg),
+                        TranscriptKind::Output => ("OUTPUT", c.text_muted),
+                    };
+                    rows = rows.child(
+                        row()
+                            .key(format!("live-step-{}", start + offset))
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text(tag)
+                                    .font(mono_small(k))
+                                    .color(tag_color)
+                                    .w(54.0),
+                            )
+                            .child(
+                                text(entry.text.clone())
+                                    .font(mono_small(k))
+                                    .color(c.text_muted)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            ),
+                    );
+                }
+                progress_card = progress_card.child(rows);
+            }
+            empty_col = empty_col.child(progress_card);
+        }
 
         if let Some(err) = s
             .review_generation_error
@@ -122,14 +226,6 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         }
 
         if is_generating {
-            if let Some(last) = s.review_transcript.last() {
-                empty_col = empty_col.child(
-                    text(format!("{} ({} bytes received)", last.text, s.review_stream_bytes))
-                        .font(k.ty.small)
-                        .color(c.text_muted)
-                        .wrap(),
-                );
-            }
             action_row = action_row.child(
                 Button::new("Cancel")
                     .variant(ButtonVariant::Neutral)

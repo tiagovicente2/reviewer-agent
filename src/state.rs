@@ -2347,6 +2347,7 @@ impl AppState {
                 if self.is_remote_configured() && self.remote_sse_stop.is_none() {
                     self.start_remote_sse();
                 }
+                self.sync_remote_preferences();
                 self.push_toast(Tone::Success, "Settings saved", None, tx);
             }
             Err(err) => {
@@ -3386,6 +3387,7 @@ impl AppState {
         self.remote_sse_stop = Some(stop.clone());
         self.remote_sse_had_connection = false;
         self.remote_connection = RemoteConnectionState::Connecting;
+        self.sync_remote_preferences();
 
         self.spawn_bg(move |tx, waker| {
             let status_tx = tx.clone();
@@ -3420,6 +3422,19 @@ impl AppState {
         self.spawn_bg(move |tx, waker| {
             let _ = tx.send(BackgroundMsg::RemoteMeLoaded(client.fetch_me()));
             wake(&waker);
+        });
+    }
+
+    fn sync_remote_preferences(&mut self) {
+        if self.is_headless_scene {
+            return;
+        }
+        let Some(client) = self.remote_client() else {
+            return;
+        };
+        let lang = self.settings.review_language;
+        self.spawn_bg(move |_tx, _waker| {
+            let _ = client.update_preferences(lang);
         });
     }
 
@@ -3846,6 +3861,9 @@ impl AppState {
         };
         self.active_pr_remote_status = RemoteReviewStatus::Queued;
         self.active_pr_remote_review_error = None;
+        if self.review_generating_key.is_none() {
+            self.review_transcript.clear();
+        }
         if let Some(item) = self.remote_inbox_by_key.get_mut(&normalized_pr_key(&key)) {
             item.review_status = RemoteReviewStatus::Queued;
             item.review_error = None;
@@ -4143,6 +4161,12 @@ impl AppState {
                     item.review_error = error.clone();
                 }
                 if is_selected {
+                    if review_status == RemoteReviewStatus::Reviewing
+                        && self.active_pr_remote_status != RemoteReviewStatus::Reviewing
+                        && self.review_generating_key.is_none()
+                    {
+                        self.review_transcript.clear();
+                    }
                     self.active_pr_remote_status = review_status;
                     self.active_pr_remote_review_error = error;
                 }
