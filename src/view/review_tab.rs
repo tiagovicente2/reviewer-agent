@@ -1,4 +1,5 @@
 use rune::{col, icon, row, text, El, TextEdit, Tx};
+use rune_kit::diff::{FileDiff, LineKind};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
     SegmentedControl, TextArea,
@@ -12,7 +13,7 @@ use crate::model::{
 use crate::policy::{
     get_review_submission_policy, is_publishable_finding, ReviewSubmissionPolicyInput,
 };
-use crate::state::{ActiveModal, AppState, FindingFilter};
+use crate::state::{find_file_index, ActiveModal, AppState, FindingFilter};
 use crate::view::settings::{remote_review_pill, tone_pill};
 use crate::view::{mono_small, scroll_y, severity_colors, severity_pill, verdict_pill};
 
@@ -243,9 +244,8 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
     let mut content = col()
         .key("review-tab-content")
         .w_full()
-        .max_w(920.0)
-        .padding(20.0)
-        .gap(16.0);
+        .padding(18.0)
+        .gap(14.0);
 
     // 1. Stale review warning if HEAD SHA changed
     if !review.reviewed_head_sha.is_empty()
@@ -415,9 +415,6 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .wrap(),
         );
 
-    content = content.child(summary_card);
-    content = content.child(render_followup_card(s, k));
-
     // 3. Submit Review to GitHub Card (single-pass finding tallies)
     let mut actionable_count = 0usize;
     let mut unpublished_actionable = 0usize;
@@ -450,7 +447,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         reviewed_head_sha: Some(review.reviewed_head_sha.as_str()),
     });
 
-    let mut reason_col = col().gap(2.0).grow(1.0).min_w(0.0);
+    let mut reason_col = col().w_full().gap(2.0);
     match (
         policy.approve_disabled_reason.as_deref(),
         policy.request_changes_disabled_reason.as_deref(),
@@ -482,7 +479,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
             }
             if a.is_none() && r.is_none() {
                 reason_col = reason_col.child(
-                    text("Reviews are never submitted without your explicit confirmation.")
+                    text("Reviews are never submitted without your confirmation.")
                         .font(k.ty.small)
                         .color(c.text_faint)
                         .wrap(),
@@ -494,23 +491,20 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
     let submit_card = col()
         .key("review-submit-card")
         .w_full()
-        .padding(16.0)
+        .padding(14.0)
         .gap(10.0)
         .radius(k.radius.md)
         .fill(c.layer_01)
         .border(1.0, c.border_weak)
         .child(
-            row()
+            col()
                 .w_full()
-                .center_y()
-                .justify_between()
-                .flex_wrap()
-                .gap(8.0)
+                .gap(4.0)
                 .child(
                     row()
                         .gap(8.0)
                         .center_y()
-                        .child(icon(&icons::GITHUB, 16.0).color(c.icon_base))
+                        .child(icon(&icons::GITHUB, 15.0).color(c.icon_base))
                         .child(
                             text("Submit Review to GitHub")
                                 .font(k.ty.ui_medium)
@@ -520,10 +514,10 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .child(
                     text(if unpublished_actionable > 0 {
                         format!(
-                            "{unpublished_actionable} unpublished actionable finding(s) will be bundled with Request Changes"
+                            "{unpublished_actionable} unpublished finding(s) will be bundled with Request Changes"
                         )
                     } else {
-                        "All actionable findings published or none pending".to_string()
+                        "Ready to submit top-level review".to_string()
                     })
                     .font(k.ty.small)
                     .color(c.text_muted)
@@ -532,9 +526,9 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         )
         .child(
             TextArea::new(&s.review_body_edit)
-                .label("Top-level GitHub review comment")
-                .placeholder("Optional top-level summary comment for GitHub...")
-                .rows(3)
+                .label("Review comment for GitHub")
+                .placeholder("Optional top-level comment for GitHub...")
+                .rows(4)
                 .width(None)
                 .on_edit(|s: &mut AppState| &mut s.review_body_edit)
                 .build(k)
@@ -543,52 +537,44 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         .child(
             row()
                 .w_full()
-                .center_y()
-                .justify_between()
-                .flex_wrap()
                 .gap(8.0)
-                .child(reason_col)
+                .center_y()
+                .flex_wrap()
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            Button::new("Approve PR")
-                                .variant(ButtonVariant::Neutral)
-                                .control_size(ControlSize::Regular)
-                                .icon(&icons::CHECK)
-                                .disabled(!policy.can_approve || s.submitting_review)
-                                .on_press(|s: &mut AppState| {
-                                    s.modal = ActiveModal::ConfirmSubmitReview {
-                                        event: ReviewSubmitEvent::Approve,
-                                    };
-                                })
-                                .build(k)
-                                .key("btn-approve-pr"),
-                        )
-                        .child(
-                            Button::new("Request Changes")
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Regular)
-                                .disabled(!policy.can_request_changes || s.submitting_review)
-                                .on_press(|s: &mut AppState| {
-                                    s.modal = ActiveModal::ConfirmSubmitReview {
-                                        event: ReviewSubmitEvent::RequestChanges,
-                                    };
-                                })
-                                .build(k)
-                                .key("btn-request-changes-pr"),
-                        ),
+                    Button::new("Approve PR")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .icon(&icons::CHECK)
+                        .disabled(!policy.can_approve || s.submitting_review)
+                        .on_press(|s: &mut AppState| {
+                            s.modal = ActiveModal::ConfirmSubmitReview {
+                                event: ReviewSubmitEvent::Approve,
+                            };
+                        })
+                        .build(k)
+                        .key("btn-approve-pr"),
+                )
+                .child(
+                    Button::new("Request Changes")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Regular)
+                        .disabled(!policy.can_request_changes || s.submitting_review)
+                        .on_press(|s: &mut AppState| {
+                            s.modal = ActiveModal::ConfirmSubmitReview {
+                                event: ReviewSubmitEvent::RequestChanges,
+                            };
+                        })
+                        .build(k)
+                        .key("btn-request-changes-pr"),
                 ),
-        );
-
-    content = content.child(submit_card);
+        )
+        .child(reason_col);
 
     // 4. Findings Filter & Cards
     let filter_labels = [
         format!("All ({})", review.findings.len()),
         format!("Actionable ({actionable_count})"),
-        format!("Critical & High ({critical_high_count})"),
+        format!("High+ ({critical_high_count})"),
         format!("Published ({published_count})"),
     ];
     let selected_filter = match s.finding_filter {
@@ -625,8 +611,6 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .key("findings-filter-segmented"),
         );
 
-    content = content.child(filter_bar);
-
     let filtered_findings: Vec<&ReviewFinding> = review
         .findings
         .iter()
@@ -640,8 +624,16 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         })
         .collect();
 
+    let mut left_col = col()
+        .key("review-main-column")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(14.0)
+        .child(summary_card)
+        .child(filter_bar);
+
     if filtered_findings.is_empty() {
-        content = content.child(
+        left_col = left_col.child(
             col()
                 .w_full()
                 .padding(20.0)
@@ -657,11 +649,28 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         );
     } else {
         for finding in filtered_findings {
-            content = content.child(render_review_finding_card(s, finding, k));
+            left_col = left_col.child(render_review_finding_card(s, finding, k));
         }
     }
 
-    scroll_y(col().w_full().items_center().child(content))
+    let right_rail = col()
+        .key("review-action-rail")
+        .w(320.0)
+        .gap(14.0)
+        .child(submit_card)
+        .child(render_followup_card(s, k));
+
+    content = content.child(
+        row()
+            .key("review-two-column-body")
+            .w_full()
+            .gap(16.0)
+            .items_start()
+            .child(left_col)
+            .child(right_rail),
+    );
+
+    scroll_y(content)
         .key("review-tab-scroll")
         .w_full()
         .h_full()
@@ -870,6 +879,267 @@ fn render_followup_card(s: &AppState, k: &Kit) -> El {
     .child(row().w_full().center_y().justify_end().child(composer_actions))
 }
 
+struct ExcerptLine {
+    kind: LineKind,
+    line_no: Option<u32>,
+    text: String,
+    highlighted: bool,
+}
+
+struct DiffExcerpt {
+    header: String,
+    lines: Vec<ExcerptLine>,
+    truncated: bool,
+}
+
+const MAX_EXCERPT_LINES: usize = 18;
+const EXCERPT_CONTEXT: usize = 3;
+
+fn extract_finding_diff_excerpt(
+    files: &[FileDiff],
+    finding: &ReviewFinding,
+) -> Option<DiffExcerpt> {
+    let file_idx = find_file_index(files, &finding.file_path)?;
+    let file = files.get(file_idx)?;
+    if file.binary || file.hunks.is_empty() {
+        return None;
+    }
+
+    let range = match (finding.line_start, finding.line_end) {
+        (Some(s), Some(e)) => Some((s.min(e), s.max(e))),
+        (Some(s), None) => Some((s, s)),
+        (None, Some(e)) => Some((e, e)),
+        (None, None) => None,
+    };
+
+    let mut chosen_hunk = None;
+    let mut match_span: Option<(usize, usize)> = None;
+
+    if let Some((start, end)) = range {
+        // 1. Exact overlap inside a hunk.
+        for hunk in &file.hunks {
+            let mut first = None;
+            let mut last = None;
+            for (idx, line) in hunk.lines.iter().enumerate() {
+                let n = line.new.or(line.old);
+                if let Some(n) = n
+                    && n >= start
+                    && n <= end
+                {
+                    if first.is_none() {
+                        first = Some(idx);
+                    }
+                    last = Some(idx);
+                }
+            }
+            if let (Some(f), Some(l)) = (first, last) {
+                chosen_hunk = Some(hunk);
+                match_span = Some((f, l));
+                break;
+            }
+        }
+
+        // 2. Nearest hunk within 25 lines if finding references adjacent context.
+        if chosen_hunk.is_none() {
+            let mut best: Option<(u32, &rune_kit::diff::Hunk)> = None;
+            for hunk in &file.hunks {
+                let h_start = hunk.new_start.max(1);
+                let h_end = h_start.saturating_add(hunk.new_count.max(1));
+                let dist = if end < h_start {
+                    h_start - end
+                } else {
+                    start.saturating_sub(h_end)
+                };
+                if dist <= 25 && best.is_none_or(|(d, _)| dist < d) {
+                    best = Some((dist, hunk));
+                }
+            }
+            chosen_hunk = best.map(|(_, h)| h);
+        }
+    } else {
+        chosen_hunk = file.hunks.first();
+    }
+
+    let hunk = chosen_hunk?;
+    if hunk.lines.is_empty() {
+        return None;
+    }
+
+    let (mut lo, mut hi) = match match_span {
+        Some((f, l)) => (
+            f.saturating_sub(EXCERPT_CONTEXT),
+            (l + EXCERPT_CONTEXT + 1).min(hunk.lines.len()),
+        ),
+        None => (0, hunk.lines.len().min(12)),
+    };
+
+    let mut truncated = false;
+    if hi - lo > MAX_EXCERPT_LINES {
+        if let Some((f, _)) = match_span {
+            lo = f.saturating_sub(2);
+            hi = (lo + MAX_EXCERPT_LINES).min(hunk.lines.len());
+        } else {
+            hi = lo + MAX_EXCERPT_LINES;
+        }
+        truncated = true;
+    }
+
+    let lines = hunk.lines[lo..hi]
+        .iter()
+        .map(|line| {
+            let line_no = line.new.or(line.old);
+            let highlighted = match (range, line_no) {
+                (Some((s, e)), Some(n)) => n >= s && n <= e,
+                _ => false,
+            };
+            ExcerptLine {
+                kind: line.kind,
+                line_no,
+                text: line.text.clone(),
+                highlighted,
+            }
+        })
+        .collect();
+
+    Some(DiffExcerpt {
+        header: hunk.header(),
+        lines,
+        truncated,
+    })
+}
+
+fn render_finding_code_preview(
+    s: &AppState,
+    finding: &ReviewFinding,
+    accent_border: rune::Color,
+    k: &Kit,
+) -> Option<El> {
+    let c = &k.c;
+    if let Some(excerpt) = extract_finding_diff_excerpt(s.diff.files(), finding) {
+        let f_id_jump = finding.id.clone();
+        let mut rows = col().w_full().py(4.0);
+        for (idx, line) in excerpt.lines.iter().enumerate() {
+            let (sign, sign_color, bg_opt) = match line.kind {
+                LineKind::Added => ("+", c.success.fg, Some(c.success.bg)),
+                LineKind::Removed => ("-", c.danger.fg, Some(c.danger.bg)),
+                LineKind::Context => (" ", c.text_faint, None),
+            };
+            let num_str = line
+                .line_no
+                .map(|n| format!("{n:>4}"))
+                .unwrap_or_else(|| "    ".to_string());
+            let mut r = row()
+                .key(format!("fdiff-{}-{idx}", finding.id))
+                .w_full()
+                .px(8.0)
+                .py(1.0)
+                .gap(8.0)
+                .items_start()
+                .child(
+                    text(num_str)
+                        .font(mono_small(k))
+                        .color(if line.highlighted {
+                            c.text_base
+                        } else {
+                            c.text_faint
+                        })
+                        .w(32.0),
+                )
+                .child(text(sign).font(mono_small(k)).color(sign_color).w(10.0))
+                .child(
+                    text(line.text.clone())
+                        .font(mono_small(k))
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                );
+            if let Some(bg) = bg_opt {
+                r = r.fill(bg);
+            }
+            if line.highlighted {
+                r = r.border_sides([0.0, 0.0, 0.0, 2.0], accent_border);
+            }
+            rows = rows.child(r);
+        }
+
+        let mut box_el = col()
+            .key(format!("review-finding-diff-{}", finding.id))
+            .w_full()
+            .radius(k.radius.sm)
+            .fill(c.bg_base)
+            .border(1.0, c.border_weak)
+            .clip_rounded(k.radius.sm)
+            .child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(4.0)
+                    .gap(8.0)
+                    .center_y()
+                    .justify_between()
+                    .fill(c.layer_02)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak)
+                    .child(
+                        text(excerpt.header)
+                            .font(mono_small(k))
+                            .color(c.text_faint)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("Open in Changes")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                                s.jump_to_finding_in_diff(&f_id_jump, tx);
+                            })
+                            .build(k)
+                            .key(format!("diff-preview-jump-{}", finding.id)),
+                    ),
+            )
+            .child(rows);
+
+        if excerpt.truncated {
+            box_el = box_el.child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(4.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak)
+                    .child(
+                        text("… truncated · open in Changes for full diff")
+                            .font(mono_small(k))
+                            .color(c.text_faint),
+                    ),
+            );
+        }
+        return Some(box_el);
+    }
+
+    let snippet = finding
+        .code_snippet
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(
+        col()
+            .key(format!("review-finding-snippet-{}", finding.id))
+            .w_full()
+            .padding(10.0)
+            .radius(k.radius.sm)
+            .fill(c.bg_base)
+            .border(1.0, c.border_weak)
+            .child(
+                text(snippet.to_string())
+                    .font(mono_small(k))
+                    .color(c.text_base)
+                    .wrap(),
+            ),
+    )
+}
+
 fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) -> El {
     let c = &k.c;
     let (_, _, border_col) = severity_colors(k, finding.severity);
@@ -1010,6 +1280,10 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
                 .wrap(),
         );
 
+    if let Some(code_preview) = render_finding_code_preview(s, finding, border_col, k) {
+        card = card.child(code_preview);
+    }
+
     if is_editing
         && let Some((_, edit_state)) = &s.review_finding_edit
     {
@@ -1089,37 +1363,13 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
                         ),
                 ),
         );
-    } else if let Some(draft) = finding
-        .suggested_comment_body
-        .as_deref()
-        .filter(|d| !d.trim().is_empty() && d.trim() != finding.body.trim())
-    {
-        card = card.child(
-            col()
-                .w_full()
-                .padding(10.0)
-                .gap(4.0)
-                .radius(k.radius.sm)
-                .fill(c.layer_02)
-                .border(0.5, c.border_weak)
-                .child(
-                    text("GitHub comment draft")
-                        .font(k.ty.small_medium)
-                        .color(c.text_muted),
-                )
-                .child(
-                    text(draft.to_string())
-                        .font(k.ty.small)
-                        .color(c.text_base)
-                        .wrap(),
-                ),
-        );
     }
 
     if let Some(fix) = finding
         .fix_suggestion
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != finding.body.trim())
     {
         card = card.child(
             col()
@@ -1128,7 +1378,7 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
                 .gap(4.0)
                 .radius(k.radius.sm)
                 .fill(c.layer_02)
-                .border(0.5, c.border_weak)
+                .border_sides([0.0, 0.0, 0.0, 2.0], c.success.fg)
                 .child(
                     text("Suggested fix")
                         .font(k.ty.small_medium)
