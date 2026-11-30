@@ -1191,18 +1191,20 @@ fn build_agent_invocation(
             if let Some(dir) = worktree_path {
                 args.extend([
                     "--tools".to_string(),
-                    "Read,Grep,Glob,Bash".to_string(),
+                    "Read,Grep,Glob".to_string(),
                     "--allowedTools".to_string(),
-                    "Read,Grep,Glob,Bash(pxdocs:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)".to_string(),
+                    "Read,Grep,Glob".to_string(),
                     "--disallowedTools".to_string(),
-                    "Edit,Write,NotebookEdit,WebFetch,WebSearch".to_string(),
+                    "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch".to_string(),
                     "--add-dir".to_string(),
                     dir.to_string_lossy().into_owned(),
                 ]);
             } else {
                 args.extend([
-                    "--allowedTools".to_string(),
-                    "Bash(pxdocs:*)".to_string(),
+                    "--tools".to_string(),
+                    String::new(),
+                    "--disallowedTools".to_string(),
+                    "Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch".to_string(),
                 ]);
             }
             args.extend([
@@ -1219,10 +1221,7 @@ fn build_agent_invocation(
             ("claude", args, user_prompt.to_string(), Vec::new())
         }
         CodeAgent::Opencode => {
-            let mut args = vec!["run".to_string()];
-            if worktree_path.is_none() {
-                args.push("--pure".to_string());
-            }
+            let mut args = vec!["run".to_string(), "--pure".to_string()];
             if let Some(m) = model.filter(|m| *m != "opencode/default") {
                 args.push("--model".to_string());
                 args.push(m.to_string());
@@ -1233,8 +1232,18 @@ fn build_agent_invocation(
                 "--format".to_string(),
                 "json".to_string(),
             ]);
+            let permission = if worktree_path.is_some() {
+                r#"{"*":"deny","read":"allow","grep":"allow","glob":"allow","list":"allow"}"#
+            } else {
+                r#"{"*":"deny"}"#
+            };
             let combined = format!("{system_prompt}\n\n{user_prompt}");
-            ("opencode", args, combined, Vec::new())
+            (
+                "opencode",
+                args,
+                combined,
+                vec![("OPENCODE_PERMISSION", permission)],
+            )
         }
         CodeAgent::Codex => {
             let mut args = vec![
@@ -2271,8 +2280,9 @@ mod tests {
 
         let (_, claude_wt_args, _, _) =
             build_agent_invocation(CodeAgent::Claude, Some("sonnet"), "sys", "usr", Some(wt));
-        assert!(claude_wt_args.contains(&"Read,Grep,Glob,Bash".to_string()));
+        assert!(claude_wt_args.contains(&"Read,Grep,Glob".to_string()));
         assert!(claude_wt_args.contains(&"--disallowedTools".to_string()));
+        assert!(claude_wt_args.contains(&"Bash,Edit,Write,NotebookEdit,WebFetch,WebSearch".to_string()));
         assert!(claude_wt_args.contains(&"/tmp/wt-pr-42".to_string()));
 
         let (_, codex_wt_args, _, _) =
@@ -2280,15 +2290,16 @@ mod tests {
         assert!(codex_wt_args.contains(&"-C".to_string()));
         assert!(codex_wt_args.contains(&"/tmp/wt-pr-42".to_string()));
 
-        let (_, oc_wt_args, _, _) = build_agent_invocation(
+        let (_, oc_wt_args, _, oc_wt_env) = build_agent_invocation(
             CodeAgent::Opencode,
             Some("opencode/default"),
             "sys",
             "usr",
             Some(wt),
         );
-        assert!(!oc_wt_args.contains(&"--pure".to_string()));
+        assert!(oc_wt_args.contains(&"--pure".to_string()));
         assert!(!oc_wt_args.contains(&"--model".to_string()));
+        assert!(oc_wt_env.iter().any(|(k, v)| *k == "OPENCODE_PERMISSION" && v.contains(r#""*":"deny""#)));
     }
 
     #[test]
