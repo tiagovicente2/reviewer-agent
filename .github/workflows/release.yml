@@ -59,10 +59,11 @@ jobs:
         run: |
           set -euo pipefail
           stage="dist/reviewer-agent-${{ matrix.artifact }}"
-          mkdir -p "$stage"
+          mkdir -p "$stage/assets"
           cp target/release/reviewer-agent "$stage/reviewer-agent"
           chmod +x "$stage/reviewer-agent"
           cp assets/icon.png "$stage/icon.png"
+          cp assets/icon*.png "$stage/assets/"
           tar -czf "reviewer-agent-${{ matrix.artifact }}.tar.gz" -C dist "reviewer-agent-${{ matrix.artifact }}"
 
       - name: Stage release bundle (Windows)

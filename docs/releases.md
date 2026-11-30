@@ -1,13 +1,14 @@
 # Releases
 
-Releases are built by GitHub Actions when a `v*` tag is pushed.
+Prebuilt binaries are built and published automatically by GitHub Actions (`.github/workflows/release.yml`) whenever a `v*` tag is pushed.
 
 ## Version bump
 
-Update `package.json` with the next version and commit it:
+Update `version` in `Cargo.toml`, refresh `Cargo.lock`, and commit:
 
 ```bash
-git add package.json
+cargo check
+git add Cargo.toml Cargo.lock
 git commit -m "chore: release v0.x.x"
 ```
 
@@ -19,22 +20,8 @@ git push origin main
 git push origin v0.x.x
 ```
 
-The release workflow builds Linux, macOS, and Windows artifacts and attaches them to the GitHub release.
+The `release` workflow builds `linux-x64` (`.tar.gz`), `macos-arm64` (`.tar.gz`), and `windows-x64` (`.zip`) archives, generates `SHA256SUMS`, and attaches all artifacts to the GitHub release so `scripts/install.sh` and `scripts/install.ps1` pick up the new version immediately.
 
-## Release title and notes
+## Manual test build
 
-Use a title in this format:
-
-```text
-Release 0.x.x
-```
-
-Keep the release notes short and focused on the main user-facing changes.
-
-Example:
-
-```bash
-gh release create v0.x.x \
-  --title "Release 0.x.x" \
-  --notes "Adds Codex support and improves review comment publishing."
-```
+You can also trigger the `release` workflow manually from the GitHub Actions tab (`workflow_dispatch`) to verify cross-platform builds without publishing a release.
