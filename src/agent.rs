@@ -21,7 +21,8 @@ use crate::process::{
 use crate::repo::{prepare_review_worktree, WorktreeSource};
 use crate::storage::{now_iso_timestamp, ReviewStore};
 
-pub const MAX_PROMPT_DIFF_CHARS: usize = 180_000;
+pub const MAX_PROMPT_DIFF_CHARS: usize = 120_000;
+pub const MAX_WORKTREE_PROMPT_DIFF_CHARS: usize = 60_000;
 const REVIEW_TIMEOUT_SECS: u64 = 600;
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(600);
 
@@ -472,19 +473,76 @@ pub fn build_system_prompt_with_context(
     sections.join("\n\n")
 }
 
+fn is_noisy_lockfile_header(header_line: &str) -> bool {
+    let lower = header_line.to_ascii_lowercase();
+    [
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "cargo.lock",
+        "composer.lock",
+        "poetry.lock",
+        "gemfile.lock",
+    ]
+    .iter()
+    .any(|name| lower.contains(name))
+}
+
+fn strip_noisy_lockfile_diffs(diff: &str) -> String {
+    if !diff.contains("diff --git ") {
+        return diff.to_string();
+    }
+    let mut out = String::with_capacity(diff.len().min(MAX_PROMPT_DIFF_CHARS + 1024));
+    let mut skipping = false;
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            if is_noisy_lockfile_header(line) {
+                skipping = true;
+                out.push_str(line.trim_end());
+                out.push_str("  # [lockfile diff omitted from prompt]\n");
+                continue;
+            }
+            skipping = false;
+        }
+        if !skipping {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 pub fn build_user_prompt(details: &GitHubPullRequestDetails) -> (String, bool) {
-    let truncated = details.diff.len() > MAX_PROMPT_DIFF_CHARS;
+    build_user_prompt_for_mode(details, false)
+}
+
+pub fn build_user_prompt_for_mode(
+    details: &GitHubPullRequestDetails,
+    has_codebase_access: bool,
+) -> (String, bool) {
+    let filtered_diff = strip_noisy_lockfile_diffs(&details.diff);
+    let max_chars = if has_codebase_access {
+        MAX_WORKTREE_PROMPT_DIFF_CHARS
+    } else {
+        MAX_PROMPT_DIFF_CHARS
+    };
+    let truncated = filtered_diff.len() > max_chars;
     let diff_text = if truncated {
-        let mut cut = MAX_PROMPT_DIFF_CHARS;
-        while !details.diff.is_char_boundary(cut) {
+        let mut cut = max_chars;
+        while !filtered_diff.is_char_boundary(cut) {
             cut -= 1;
         }
-        let mut out = String::with_capacity(cut + 48);
-        out.push_str(&details.diff[..cut]);
-        out.push_str("\n\n... [Diff truncated due to size limit] ...");
+        let mut out = String::with_capacity(cut + 128);
+        out.push_str(&filtered_diff[..cut]);
+        if has_codebase_access {
+            out.push_str(
+                "\n\n... [Diff truncated in prompt to fit context; inspect remaining changed files directly in the worktree using Read/Grep] ...",
+            );
+        } else {
+            out.push_str("\n\n... [Diff truncated due to size limit] ...");
+        }
         out
     } else {
-        details.diff.clone()
+        filtered_diff
     };
 
     let file_list = if details.files.is_empty() {
@@ -673,7 +731,8 @@ where
         worktree_path.is_some(),
         repo_guidelines,
     );
-    let (user_prompt, diff_was_truncated) = build_user_prompt(details);
+    let (user_prompt, diff_was_truncated) =
+        build_user_prompt_for_mode(details, worktree_path.is_some());
 
     on_progress(
         TranscriptEntry {
@@ -1147,6 +1206,9 @@ fn build_agent_invocation(
                 ]);
             }
             args.extend([
+                "--strict-mcp-config".to_string(),
+                "--disable-slash-commands".to_string(),
+                "--no-session-persistence".to_string(),
                 "--system-prompt".to_string(),
                 system_prompt.to_string(),
                 "--output-format".to_string(),

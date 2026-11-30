@@ -70,26 +70,48 @@ log "installed launcher: $BIN_DIR/$APP_NAME"
 
 if [[ "$platform" == "linux" ]]; then
   mkdir -p "$DESKTOP_DIR"
-  icon_path="$INSTALL_DIR/icon.png"
-  if [[ ! -f "$icon_path" ]]; then
-    icon_path="$INSTALL_DIR/assets/icon.png"
-  fi
-  if [[ ! -f "$icon_path" ]]; then
-    icon_path="$APP_NAME"
+  HICOLOR_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor"
+  APP_ID="dev.local.reviewer-agent"
+  installed_hicolor=0
+  for sz in 16 32 48 64 128 256 512; do
+    src_icon="$INSTALL_DIR/assets/icon-${sz}.png"
+    if [[ ! -f "$src_icon" && "$sz" == "512" && -f "$INSTALL_DIR/assets/icon.png" ]]; then
+      src_icon="$INSTALL_DIR/assets/icon.png"
+    fi
+    if [[ -f "$src_icon" ]]; then
+      dest_dir="$HICOLOR_DIR/${sz}x${sz}/apps"
+      mkdir -p "$dest_dir"
+      chmod 755 "$HICOLOR_DIR/${sz}x${sz}" "$dest_dir" 2>/dev/null || true
+      cp "$src_icon" "$dest_dir/${APP_NAME}.png"
+      ln -sfn "${APP_NAME}.png" "$dest_dir/${APP_ID}.png"
+      installed_hicolor=1
+    fi
+  done
+  if [[ "$installed_hicolor" -eq 1 ]]; then
+    icon_value="$APP_NAME"
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$HICOLOR_DIR" >/dev/null 2>&1 || true
+  else
+    icon_value="$INSTALL_DIR/icon.png"
+    if [[ ! -f "$icon_value" ]]; then
+      icon_value="$INSTALL_DIR/assets/icon.png"
+    fi
+    if [[ ! -f "$icon_value" ]]; then
+      icon_value="$APP_NAME"
+    fi
   fi
   cat > "$DESKTOP_DIR/reviewer-agent.desktop" <<EOF
 [Desktop Entry]
 Name=Reviewer Agent
 Comment=AI-assisted GitHub pull request review drafts
 Exec=$launcher
-Icon=$icon_path
+Icon=$icon_value
 Terminal=false
 Type=Application
 Categories=Development;
-StartupWMClass=dev.local.reviewer-agent
+StartupWMClass=$APP_ID
 EOF
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
-  log "installed desktop entry: $DESKTOP_DIR/reviewer-agent.desktop"
+  log "installed desktop entry: $DESKTOP_DIR/reviewer-agent.desktop (Icon=$icon_value)"
 else
   apps_dir="${REVIEWER_AGENT_APPS_DIR:-$HOME/Applications}"
   app_bundle="$(find "$INSTALL_DIR" -maxdepth 1 -name '*.app' -type d | head -n 1 || true)"
