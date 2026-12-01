@@ -64,6 +64,9 @@ jobs:
           chmod +x "$stage/reviewer-agent"
           cp assets/icon.png "$stage/icon.png"
           cp assets/icon*.png "$stage/assets/"
+          if [[ -d assets/omarchy-icons ]]; then
+            cp -R assets/omarchy-icons "$stage/assets/"
+          fi
           tar -czf "reviewer-agent-${{ matrix.artifact }}.tar.gz" -C dist "reviewer-agent-${{ matrix.artifact }}"
 
       - name: Stage release bundle (macOS)

@@ -112,6 +112,23 @@ StartupWMClass=$APP_ID
 EOF
   command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
   log "installed desktop entry: $DESKTOP_DIR/reviewer-agent.desktop (Icon=$icon_value)"
+  if [[ -d "$INSTALL_DIR/assets/omarchy-icons" ]] && { command -v omarchy-theme-set-icons >/dev/null 2>&1 || [[ -d "$HOME/.config/omarchy" ]]; }; then
+    installed_omarchy_icons=0
+    for set_dir in "$INSTALL_DIR/assets/omarchy-icons"/*; do
+      [[ -d "$set_dir" && -f "$set_dir/${APP_NAME}.svg.tpl" ]] || continue
+      set_name="$(basename "$set_dir")"
+      dest_set="$HOME/.config/omarchy/icons/$set_name"
+      mkdir -p "$dest_set"
+      cp "$set_dir/${APP_NAME}.svg.tpl" "$dest_set/${APP_NAME}.svg.tpl"
+      installed_omarchy_icons=1
+    done
+    if [[ "$installed_omarchy_icons" -eq 1 ]]; then
+      if command -v omarchy-theme-set-icons >/dev/null 2>&1; then
+        omarchy-theme-set-icons >/dev/null 2>&1 || true
+      fi
+      log "installed Omarchy theme icon templates"
+    fi
+  fi
 else
   apps_dir="${REVIEWER_AGENT_APPS_DIR:-$HOME/Applications}"
   app_bundle="$(find "$INSTALL_DIR" -maxdepth 1 -name '*.app' -type d | head -n 1 || true)"
