@@ -443,6 +443,75 @@ pub fn save_app_settings_to(path: &Path, settings: &AppSettings) -> Result<AppSe
 }
 
 // ---------------------------------------------------------------------------
+// Panel Layout Persistence
+// ---------------------------------------------------------------------------
+
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 240.0;
+pub const SIDEBAR_MIN_WIDTH: f32 = 190.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
+pub const INSPECTOR_DEFAULT_WIDTH: f32 = 250.0;
+pub const INSPECTOR_MIN_WIDTH: f32 = 200.0;
+pub const INSPECTOR_MAX_WIDTH: f32 = 520.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelLayoutState {
+    pub sidebar_width: u32,
+    pub sidebar_open: bool,
+    pub inspector_width: u32,
+    pub inspector_open: bool,
+}
+
+impl Default for PanelLayoutState {
+    fn default() -> Self {
+        Self {
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH as u32,
+            sidebar_open: true,
+            inspector_width: INSPECTOR_DEFAULT_WIDTH as u32,
+            inspector_open: true,
+        }
+    }
+}
+
+pub fn normalize_panel_layout(layout: PanelLayoutState) -> PanelLayoutState {
+    PanelLayoutState {
+        sidebar_width: layout
+            .sidebar_width
+            .clamp(SIDEBAR_MIN_WIDTH as u32, SIDEBAR_MAX_WIDTH as u32),
+        sidebar_open: layout.sidebar_open,
+        inspector_width: layout
+            .inspector_width
+            .clamp(INSPECTOR_MIN_WIDTH as u32, INSPECTOR_MAX_WIDTH as u32),
+        inspector_open: layout.inspector_open,
+    }
+}
+
+pub fn layout_path() -> PathBuf {
+    config_dir().join("layout.json")
+}
+
+pub fn load_panel_layout() -> PanelLayoutState {
+    load_panel_layout_from(&layout_path())
+}
+
+pub fn load_panel_layout_from(path: &Path) -> PanelLayoutState {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return PanelLayoutState::default();
+    };
+    let Ok(parsed) = serde_json::from_str::<PanelLayoutState>(&raw) else {
+        return PanelLayoutState::default();
+    };
+    normalize_panel_layout(parsed)
+}
+
+pub fn save_panel_layout_to(path: &Path, layout: &PanelLayoutState) -> Result<(), String> {
+    let normalized = normalize_panel_layout(*layout);
+    let json = serde_json::to_string_pretty(&normalized)
+        .map_err(|e| format!("Failed to serialize panel layout: {e}"))?;
+    write_atomic(path, &format!("{json}\n"))
+}
+
+// ---------------------------------------------------------------------------
 // Reviewer Instructions
 // ---------------------------------------------------------------------------
 
@@ -576,6 +645,7 @@ struct PersistQueueState {
     pr_paths: HashSet<PathBuf>,
     review_paths: HashSet<PathBuf>,
     settings_jobs: Vec<(PathBuf, AppSettings)>,
+    layout_jobs: Vec<(PathBuf, PanelLayoutState)>,
 }
 
 static PERSIST_QUEUE: OnceLock<(Mutex<PersistQueueState>, Condvar)> = OnceLock::new();
@@ -592,11 +662,12 @@ fn ensure_persist_worker() {
             .spawn(|| {
                 let (lock, cvar) = persist_queue();
                 loop {
-                    let (pr_paths, review_paths, settings_jobs) = {
+                    let (pr_paths, review_paths, settings_jobs, layout_jobs) = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while guard.pr_paths.is_empty()
                             && guard.review_paths.is_empty()
                             && guard.settings_jobs.is_empty()
+                            && guard.layout_jobs.is_empty()
                         {
                             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
@@ -607,7 +678,8 @@ fn ensure_persist_worker() {
                         let prs: Vec<PathBuf> = g.pr_paths.drain().collect();
                         let revs: Vec<PathBuf> = g.review_paths.drain().collect();
                         let sets = std::mem::take(&mut g.settings_jobs);
-                        (prs, revs, sets)
+                        let layouts = std::mem::take(&mut g.layout_jobs);
+                        (prs, revs, sets, layouts)
                     };
 
                     for path in pr_paths {
@@ -643,6 +715,15 @@ fn ensure_persist_worker() {
                     for (path, settings) in latest_settings {
                         let _ = save_app_settings_to(&path, &settings);
                     }
+
+                    // Only persist the latest panel layout per path
+                    let mut latest_layouts: HashMap<PathBuf, PanelLayoutState> = HashMap::new();
+                    for (path, layout) in layout_jobs {
+                        latest_layouts.insert(path, layout);
+                    }
+                    for (path, layout) in latest_layouts {
+                        let _ = save_panel_layout_to(&path, &layout);
+                    }
                 }
             });
     });
@@ -670,6 +751,15 @@ pub fn save_app_settings_async(settings: AppSettings) {
     let (lock, cvar) = persist_queue();
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     guard.settings_jobs.push((path, settings));
+    cvar.notify_all();
+}
+
+pub fn save_panel_layout_async(layout: PanelLayoutState) {
+    ensure_persist_worker();
+    let path = layout_path();
+    let (lock, cvar) = persist_queue();
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    guard.layout_jobs.push((path, layout));
     cvar.notify_all();
 }
 
@@ -1465,6 +1555,50 @@ mod tests {
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("remoteSessionToken"));
         assert!(!raw.contains("remoteEnabled"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_layout_round_trips_and_clamps_bounds() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "reviewer-agent-panel-layout-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("layout.json");
+
+        assert_eq!(load_panel_layout_from(&path), PanelLayoutState::default());
+
+        let saved = PanelLayoutState {
+            sidebar_width: 340,
+            sidebar_open: true,
+            inspector_width: 410,
+            inspector_open: false,
+        };
+        save_panel_layout_to(&path, &saved).unwrap();
+        assert_eq!(load_panel_layout_from(&path), saved);
+
+        let extreme = PanelLayoutState {
+            sidebar_width: 999,
+            sidebar_open: false,
+            inspector_width: 10,
+            inspector_open: true,
+        };
+        save_panel_layout_to(&path, &extreme).unwrap();
+        assert_eq!(
+            load_panel_layout_from(&path),
+            PanelLayoutState {
+                sidebar_width: SIDEBAR_MAX_WIDTH as u32,
+                sidebar_open: false,
+                inspector_width: INSPECTOR_MIN_WIDTH as u32,
+                inspector_open: true,
+            }
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

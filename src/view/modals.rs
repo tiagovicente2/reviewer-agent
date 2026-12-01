@@ -1,6 +1,7 @@
-use rune::{col, row, text, El, Tx};
+use rune::{col, row, text, El, TextEdit, Tx};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Dialog, Kit, TextArea, TextInput,
+    Button, ButtonVariant, ControlSize, Dialog, Kit, Markdown, SegmentedControl, TextArea,
+    TextInput,
 };
 
 use crate::model::{CustomInstruction, ReviewSubmitEvent};
@@ -31,66 +32,178 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             })
             .unwrap_or(0);
 
-        let desc = match event {
-            ReviewSubmitEvent::Approve => format!(
-                "You are about to submit an APPROVE review on {pr_label}."
-            ),
-            ReviewSubmitEvent::RequestChanges => format!(
-                "You are about to submit a REQUEST_CHANGES review on {pr_label} with {unpublished_count} unpublished inline finding(s)."
-            ),
-        };
-
-        let body = col()
-            .w_full()
-            .min_w(0.0)
-            .px(16.0)
-            .pb(16.0)
-            .gap(12.0)
-            .child(
-                text(desc)
-                    .font(k.ty.body)
-                    .color(c.text_base)
-                    .wrap(),
-            )
-            .child(
-                text("Explicit confirmation is required before publishing a formal GitHub review decision.")
-                    .font(k.ty.ui)
-                    .color(c.text_muted)
-                    .wrap(),
-            )
-            .child(
-                row()
+        match event {
+            ReviewSubmitEvent::Approve => {
+                let body = col()
                     .w_full()
-                    .justify_end()
-                    .flex_wrap()
-                    .gap(8.0)
+                    .min_w(0.0)
+                    .px(16.0)
+                    .pb(16.0)
+                    .gap(12.0)
                     .child(
-                        Button::new("Cancel")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Regular)
-                            .on_press(|s: &mut AppState| s.modal = ActiveModal::None)
-                            .build(k)
-                            .key("modal-cancel-submit"),
+                        text(format!("Submit an approval for {pr_label} on GitHub."))
+                            .font(k.ty.body)
+                            .color(c.text_base)
+                            .wrap(),
                     )
                     .child(
-                        Button::new(format!("Confirm {}", event.label()))
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Regular)
+                        text("No review comment will be added.")
+                            .font(k.ty.ui)
+                            .color(c.text_muted)
+                            .wrap(),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .flex_wrap()
+                            .gap(8.0)
+                            .child(
+                                Button::new("Cancel")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Regular)
+                                    .on_press(|s: &mut AppState| s.modal = ActiveModal::None)
+                                    .build(k)
+                                    .key("modal-cancel-submit"),
+                            )
+                            .child(
+                                Button::new("Approve PR")
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Regular)
+                                    .disabled(s.submitting_review)
+                                    .on_press(|s: &mut AppState| {
+                                        s.trigger_submit_review(ReviewSubmitEvent::Approve);
+                                    })
+                                    .build(k)
+                                    .key("modal-confirm-submit"),
+                            ),
+                    );
+
+                Dialog::new("confirm-submit-review", "Approve Pull Request?")
+                    .open(true)
+                    .fit()
+                    .width(440.0)
+                    .child(body)
+                    .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
+                    .build(k, layer);
+            }
+            ReviewSubmitEvent::RequestChanges => {
+                let desc = if unpublished_count > 0 {
+                    format!(
+                        "Submit Request Changes on {pr_label} with {unpublished_count} unpublished inline finding(s)."
+                    )
+                } else {
+                    format!("Submit Request Changes on {pr_label}.")
+                };
+
+                let ai_draft = s
+                    .active_review
+                    .as_ref()
+                    .map(|r| r.publishable_body.trim().to_string())
+                    .filter(|d| !d.is_empty());
+                let show_insert_draft =
+                    s.review_body_edit.text.trim().is_empty() && ai_draft.is_some();
+
+                let mut label_row = row()
+                    .w_full()
+                    .center_y()
+                    .justify_between()
+                    .gap(8.0)
+                    .child(
+                        text(if unpublished_count > 0 {
+                            "Comment (optional)"
+                        } else {
+                            "Comment (required)"
+                        })
+                        .font(k.ty.small_medium)
+                        .color(c.text_muted),
+                    );
+                if show_insert_draft && let Some(draft) = ai_draft {
+                    label_row = label_row.child(
+                        Button::new("Insert AI draft")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
                             .on_press(move |s: &mut AppState| {
-                                s.trigger_submit_review(event);
+                                s.review_body_edit = TextEdit::new(draft.clone());
                             })
                             .build(k)
-                            .key("modal-confirm-submit"),
-                    ),
-            );
+                            .key("modal-insert-ai-draft"),
+                    );
+                }
 
-        Dialog::new("confirm-submit-review", format!("Submit {}?", event.label()))
-            .open(true)
-            .fit()
-            .width(480.0)
-            .child(body)
-            .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
-            .build(k, layer);
+                let can_confirm = (unpublished_count > 0
+                    || !s.review_body_edit.text.trim().is_empty())
+                    && !s.submitting_review;
+
+                let body = col()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(16.0)
+                    .pb(16.0)
+                    .gap(12.0)
+                    .child(
+                        text(desc)
+                            .font(k.ty.body)
+                            .color(c.text_base)
+                            .wrap(),
+                    )
+                    .child(
+                        col()
+                            .w_full()
+                            .gap(6.0)
+                            .child(label_row)
+                            .child(
+                                TextArea::new(&s.review_body_edit)
+                                    .label("Review comment")
+                                    .placeholder(if unpublished_count > 0 {
+                                        "Optional summary note for the author..."
+                                    } else {
+                                        "Explain the requested changes..."
+                                    })
+                                    .rows(4)
+                                    .max_height(240.0)
+                                    .width(None)
+                                    .on_edit(|s: &mut AppState| &mut s.review_body_edit)
+                                    .build(k)
+                                    .key("modal-submit-comment-input"),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .justify_end()
+                            .flex_wrap()
+                            .gap(8.0)
+                            .child(
+                                Button::new("Cancel")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Regular)
+                                    .on_press(|s: &mut AppState| s.modal = ActiveModal::None)
+                                    .build(k)
+                                    .key("modal-cancel-submit"),
+                            )
+                            .child(
+                                Button::new("Request Changes")
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Regular)
+                                    .disabled(!can_confirm)
+                                    .on_press(|s: &mut AppState| {
+                                        s.trigger_submit_review(ReviewSubmitEvent::RequestChanges);
+                                    })
+                                    .build(k)
+                                    .key("modal-confirm-submit"),
+                            ),
+                    );
+
+                Dialog::new("confirm-submit-review", "Request Changes")
+                    .open(true)
+                    .fit()
+                    .width(640.0)
+                    .child(body)
+                    .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
+                    .build(k, layer);
+            }
+        }
     }
 
     // 2. Confirm Clear Cache Modal
@@ -190,21 +303,66 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .child(
                 col()
                     .w_full()
-                    .gap(4.0)
+                    .gap(6.0)
                     .child(
-                        text("Markdown Instructions")
-                            .font(k.ty.small_medium)
-                            .color(c.text_muted),
+                        row()
+                            .w_full()
+                            .center_y()
+                            .justify_between()
+                            .gap(8.0)
+                            .child(
+                                text("Markdown Instructions")
+                                    .font(k.ty.small_medium)
+                                    .color(c.text_muted),
+                            )
+                            .child(
+                                SegmentedControl::new(
+                                    &["Source", "Read"],
+                                    Some(if s.instruction_editor_read_mode { 1 } else { 0 }),
+                                )
+                                .label("Instruction view mode")
+                                .fit()
+                                .on_pick(|s: &mut AppState, idx, _| {
+                                    s.instruction_editor_read_mode = idx == 1;
+                                })
+                                .build(k)
+                                .key("modal-inst-view-mode"),
+                            ),
                     )
-                    .child(
+                    .child(if s.instruction_editor_read_mode {
+                        let preview_inner = if s.instruction_body_edit.text.trim().is_empty() {
+                            col().w_full().padding(14.0).child(
+                                text("Nothing to preview yet. Switch to Source to write Markdown instructions.")
+                                    .font(k.ty.ui)
+                                    .color(c.text_muted),
+                            )
+                        } else {
+                            col().w_full().padding(14.0).child(
+                                Markdown::new(&s.instruction_body_edit.text)
+                                    .selectable(true)
+                                    .scroll_wide(true)
+                                    .build(k)
+                                    .key("modal-inst-read-md"),
+                            )
+                        };
+                        scroll_y(preview_inner)
+                            .key("modal-inst-read-scroll")
+                            .w_full()
+                            .min_h(260.0)
+                            .max_h(440.0)
+                            .radius(k.radius.sm)
+                            .fill(c.bg_base)
+                            .border(1.0, c.border_weak)
+                    } else {
                         TextArea::new(&s.instruction_body_edit)
                             .placeholder("Write custom rules for the AI reviewer...")
-                            .rows(6)
+                            .rows(14)
+                            .max_height(440.0)
                             .width(None)
                             .on_edit(|s: &mut AppState| &mut s.instruction_body_edit)
                             .build(k)
-                            .key("modal-inst-body"),
-                    ),
+                            .key("modal-inst-body")
+                    }),
             )
             .child(
                 row()
@@ -259,6 +417,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                                 }
                                 s.sync_selected_instruction();
                                 save_app_settings_async(s.settings.clone());
+                                s.sync_remote_preferences();
                                 s.modal = ActiveModal::None;
                             })
                             .build(k)
@@ -269,7 +428,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         Dialog::new("instruction-editor", title)
             .open(true)
             .fit()
-            .width(540.0)
+            .width(920.0)
             .child(body)
             .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
             .build(k, layer);
@@ -363,7 +522,7 @@ pub fn build(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 
         Dialog::new("error-log", "Session Error Log")
             .open(true)
-            .width(580.0)
+            .width(760.0)
             .child(body)
             .on_close(|s: &mut AppState| s.modal = ActiveModal::None)
             .build(k, layer);

@@ -23,6 +23,7 @@ const SCENES: &[SceneDef] = &[
     ("changes-split", |s| s.load_demo_scene("changes-split")),
     ("composer", |s| s.load_demo_scene("composer")),
     ("review", |s| s.load_demo_scene("review")),
+    ("review-clean", |s| s.load_demo_scene("review-clean")),
     ("modal", |s| s.load_demo_scene("modal")),
     ("generating", |s| s.load_demo_scene("generating")),
     ("loading", |s| s.load_demo_scene("loading")),
@@ -53,7 +54,9 @@ fn setup(s: &mut AppState, waker: Waker) {
 fn poll(s: &mut AppState, _elapsed: f64, tx: &mut Tx) -> bool {
     let bg = s.drain_background(tx);
     let toast = s.tick_toasts(tx);
-    bg || toast
+    let jump = s.drain_pending_diff_jump(tx);
+    s.persist_panel_layout_if_changed(tx);
+    bg || toast || jump
 }
 
 fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -63,6 +66,10 @@ fn on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.collapse_toast_stack_on_escape(tx) {
+            return true;
+        }
+        if s.review_menu_open {
+            s.review_menu_open = false;
             return true;
         }
         if s.instruction_select_open {
@@ -199,7 +206,8 @@ mod tests {
             let probe = match scene_name {
                 "settings" | "settings-models" => "settings-save-btn",
                 "onboarding" | "onboarding-connect" | "onboarding-local" => "onboarding-card",
-                "review" => "review-submit-card",
+                "review" => "review-decision-bar",
+                "review-clean" => "review-clean-empty",
                 "modal" => "modal-confirm-submit",
                 "generating" => "activity-drawer",
                 "loading" => "overview-loading-desc",
@@ -232,9 +240,346 @@ mod tests {
                     assert!(rt.find("settings-model-filter-input").is_some());
                     assert!(rt.find("settings-model-list").is_some());
                 }
-                "review" => assert!(rt.find("review-followup-card").is_some()),
+                "review" => assert!(rt.find("review-followup-bar").is_some()),
+                "review-clean" => {
+                    assert!(rt.find("review-decision-bar").is_some());
+                    assert!(rt.find("review-followup-bar").is_some());
+                    assert!(rt.find("findings-filter-segmented").is_none());
+                }
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn clicking_diff_file_header_row_toggles_collapse() {
+        let mut state = AppState::default();
+        state.load_demo_scene("changes");
+        let mut rt = Runtime::new(state, view::view, (1340.0, 840.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let (copy_x, header_y) = rt.find("copy-path-0").expect("copy-path-0 rendered");
+        let click = |rt: &mut Runtime<AppState>, x: f32, y: f32, t: f64| {
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(t);
+            rt.frame(t + 0.016);
+        };
+
+        assert!(!rt.state.diff.collapsed(0));
+
+        // Clicking the middle of the file header bar collapses the file.
+        click(&mut rt, copy_x - 240.0, header_y, 0.1);
+        assert!(
+            rt.state.diff.collapsed(0),
+            "clicking middle of file header row should collapse file 0"
+        );
+
+        // Clicking it again expands the file.
+        click(&mut rt, copy_x - 240.0, header_y, 0.2);
+        assert!(
+            !rt.state.diff.collapsed(0),
+            "clicking middle of file header row again should expand file 0"
+        );
+
+        // Clicking the Copy path icon button must not toggle collapse.
+        click(&mut rt, copy_x, header_y, 0.3);
+        assert!(
+            !rt.state.diff.collapsed(0),
+            "clicking copy-path-0 must not collapse file 0"
+        );
+
+        // Clicking inside the left sidebar at the same y must not toggle collapse.
+        click(&mut rt, 60.0, header_y, 0.4);
+        assert!(
+            !rt.state.diff.collapsed(0),
+            "clicking left sidebar at header_y must not bleed into diff header"
+        );
+    }
+
+    #[test]
+    fn review_menu_and_ask_ai_hidden_while_running() {
+        let mut state = AppState::default();
+        state.load_demo_scene("review-clean");
+        let mut rt = Runtime::new(state, view::view, (1340.0, 840.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("review-followup-bar").is_some());
+        let (menu_x, menu_y) = rt
+            .find("toolbar-review-menu-btn")
+            .expect("toolbar-review-menu-btn rendered when remote is configured");
+        assert!(rt.find("toolbar-review-menu-menu").is_none());
+
+        rt.pointer_move(menu_x, menu_y);
+        rt.pointer_down(menu_x, menu_y);
+        rt.pointer_up(menu_x, menu_y);
+        rt.frame(0.1);
+        rt.frame(0.116);
+        assert!(rt.state.review_menu_open);
+        assert!(rt.find("toolbar-review-menu-menu").is_some());
+
+        rt.update(|s, _| s.review_generating_key = Some("anomalyco/rune#142".into()));
+        rt.frame(0.2);
+        rt.frame(0.216);
+        assert!(
+            rt.find("review-followup-bar").is_none(),
+            "Ask AI bar must stay hidden while a review is running"
+        );
+
+        rt.update(|s, _| s.review_generating_key = None);
+        rt.frame(0.3);
+        rt.frame(0.316);
+        assert!(
+            rt.find("review-followup-bar").is_some(),
+            "Ask AI bar must reappear once review finishes"
+        );
+
+        rt.update(|s, _| s.activity_drawer_open = true);
+        rt.frame(0.4);
+        rt.frame(0.416);
+        assert!(
+            rt.find("review-followup-bar").is_none(),
+            "Ask AI bar must stay hidden while Agent Transcript drawer is open"
+        );
+
+        rt.update(|s, _| s.activity_drawer_open = false);
+        rt.frame(0.5);
+        rt.frame(0.516);
+        assert!(
+            rt.find("review-followup-bar").is_some(),
+            "Ask AI bar must reappear once Agent Transcript drawer closes"
+        );
+    }
+
+    #[test]
+    fn opening_finding_in_changes_scrolls_to_target_file() {
+        use crate::model::{
+            GeneratedReview, ReviewFinding, ReviewSeverity, VerdictRecommendation,
+        };
+        use rune_kit::diff::{self, DiffState};
+
+        let mut unified = String::new();
+        for idx in 0..12 {
+            unified.push_str(&format!(
+                "diff --git a/src/module_{idx:02}.rs b/src/module_{idx:02}.rs\n\
+                 new file mode 100644\n\
+                 --- /dev/null\n\
+                 +++ b/src/module_{idx:02}.rs\n\
+                 @@ -0,0 +1,20 @@\n"
+            ));
+            for line in 1..=20 {
+                unified.push_str(&format!("+pub fn f_{idx:02}_{line:02}() -> usize {{ {line} }}\n"));
+            }
+        }
+
+        let mut state = AppState::default();
+        state.load_demo_scene("review");
+        state.active_follow_ups.clear();
+        state.diff = DiffState::new(diff::parse(&unified));
+        state.set_active_review(Some(GeneratedReview {
+            summary: "Found one deep-file issue.".into(),
+            publishable_body: String::new(),
+            verdict_recommendation: VerdictRecommendation::RequestChanges,
+            severity: ReviewSeverity::High,
+            findings: vec![ReviewFinding {
+                id: "f-deep".into(),
+                severity: ReviewSeverity::High,
+                title: "Deep file bug".into(),
+                file_path: "src/module_09.rs".into(),
+                line_start: Some(15),
+                line_end: Some(15),
+                code_snippet: None,
+                body: "Check line 15 in module 09.".into(),
+                suggested_comment_body: None,
+                fix_suggestion: None,
+                confidence: 0.95,
+                publication: None,
+            }],
+            inline_comments: Vec::new(),
+            raw_output: String::new(),
+            model_label: "Claude Code (sonnet)".into(),
+            generated_at: String::new(),
+            reviewed_head_sha: "9f81d0e44c21a8b".into(),
+            diff_was_truncated: false,
+            context_mode: None,
+        }));
+        state.active_tab = WorkspaceTab::Review;
+
+        let mut rt = Runtime::new(state, view::view, (1340.0, 840.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let (btn_x, btn_y) = rt
+            .find("diff-preview-jump-f-deep")
+            .expect("Open in Changes button should be rendered");
+        rt.pointer_move(btn_x, btn_y);
+        rt.pointer_down(btn_x, btn_y);
+        rt.pointer_up(btn_x, btn_y);
+        rt.frame(0.1);
+        rt.frame(0.116);
+        rt.update(|s, tx| {
+            s.drain_pending_diff_jump(tx);
+        });
+        rt.frame(0.15);
+        rt.frame(0.166);
+
+        assert_eq!(rt.state.active_tab, WorkspaceTab::Changes);
+        assert_eq!(
+            rt.state.diff.visible_file(),
+            9,
+            "diff should report file 9 as the visible file"
+        );
+        let (_, y_line) = rt
+            .find("df9.n15")
+            .expect("target line 15 of file 9 should be mounted");
+        assert!(
+            (120.0..=600.0).contains(&y_line),
+            "target line 15 should be inside viewport, got y={y_line}"
+        );
+        let (_, y_card) = rt
+            .find("ann-finding-f-deep")
+            .expect("inline finding card should be mounted");
+        assert!(
+            (120.0..=840.0).contains(&y_card),
+            "inline finding card should be inside viewport, got y={y_card}"
+        );
+        let (_, y_sticky) = rt
+            .find("sticky")
+            .expect("sticky header for file 9 should be mounted");
+        assert!(
+            (100.0..=260.0).contains(&y_sticky),
+            "sticky header for file 9 should sit near top of diff viewport, got y={y_sticky}"
+        );
+        if let Some((_, y0)) = rt.find("copy-path-0") {
+            assert!(
+                y0 < 100.0,
+                "diff should have scrolled past file 0, got y0={y0}"
+            );
+        }
+
+        // Phase 2: jumping to a collapsed file from Overview expands it and puts its header at top.
+        rt.update(|s, _| {
+            s.diff.set_collapsed(6, true);
+            s.active_tab = WorkspaceTab::Overview;
+        });
+        rt.frame(0.2);
+        rt.frame(0.216);
+        rt.update(|s, tx| {
+            s.jump_to_file_in_diff("src/module_06.rs", tx);
+        });
+        rt.frame(0.25);
+        rt.frame(0.266);
+        rt.update(|s, tx| {
+            s.drain_pending_diff_jump(tx);
+        });
+        rt.frame(0.3);
+        rt.frame(0.316);
+
+        assert_eq!(rt.state.active_tab, WorkspaceTab::Changes);
+        assert!(
+            !rt.state.diff.collapsed(6),
+            "jumping to collapsed file 6 should expand it"
+        );
+        assert_eq!(
+            rt.state.diff.visible_file(),
+            6,
+            "diff should report file 6 as visible after jump_to_file_in_diff"
+        );
+        let (_, y6) = rt
+            .find("copy-path-6")
+            .expect("target file 6 header should be mounted and visible");
+        assert!(
+            (100.0..=320.0).contains(&y6),
+            "target file 6 header should sit near top of diff viewport, got y={y6}"
+        );
+    }
+
+    #[test]
+    fn instruction_editor_modal_uses_wide_width_and_stays_in_viewport() {
+        let mut state = AppState::default();
+        state.load_demo_scene("settings");
+        state.instruction_name_edit = rune::TextEdit::new("PX Casual (Conventional Comments)");
+        let long_body = (1..=60)
+            .map(|i| {
+                format!(
+                    "- Regra {i}: mantenha o tom casual e direto nos comentários de review, explicando o cenário concreto e propondo o ajuste."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        state.instruction_body_edit = rune::TextEdit::new(long_body);
+        state.modal = ActiveModal::InstructionEditor { index: Some(0) };
+
+        let mut rt = Runtime::new(state, view::view, (1340.0, 840.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let dialog = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("instruction-editor-dialog"))
+            .expect("instruction-editor-dialog should be rendered");
+        assert!(
+            dialog.rect[2] >= 860.0,
+            "instruction editor dialog should use generous width, got w={}",
+            dialog.rect[2]
+        );
+        let (_, name_y) = rt
+            .find("modal-inst-name")
+            .expect("title input should be mounted");
+        assert!(
+            (40.0..=300.0).contains(&name_y),
+            "title input should stay inside viewport, got y={name_y}"
+        );
+        let (_, save_y) = rt
+            .find("modal-inst-save")
+            .expect("Save Instruction button should be mounted");
+        assert!(
+            (400.0..=820.0).contains(&save_y),
+            "Save Instruction button should stay inside viewport, got y={save_y}"
+        );
+        assert!(
+            rt.find("modal-inst-view-mode").is_some(),
+            "Source/Read switcher should be mounted"
+        );
+        assert!(
+            rt.find("modal-inst-body").is_some(),
+            "Source textarea should be mounted by default"
+        );
+        assert!(rt.find("modal-inst-read-scroll").is_none());
+
+        // Switch to Read view and verify rendered Markdown preview stays inside viewport.
+        rt.update(|s, _| s.instruction_editor_read_mode = true);
+        rt.frame(0.1);
+        rt.frame(0.116);
+        assert!(
+            rt.find("modal-inst-read-scroll").is_some(),
+            "Read scroll container should be mounted in Read mode"
+        );
+        assert!(
+            rt.find("modal-inst-read-md").is_some(),
+            "Rendered Markdown view should be mounted in Read mode"
+        );
+        assert!(
+            rt.find("modal-inst-body").is_none(),
+            "Source textarea should be hidden in Read mode"
+        );
+        let (_, save_y_read) = rt
+            .find("modal-inst-save")
+            .expect("Save Instruction button should remain mounted in Read mode");
+        assert!(
+            (400.0..=820.0).contains(&save_y_read),
+            "Save Instruction button should stay inside viewport in Read mode, got y={save_y_read}"
+        );
+
+        // Switch back to Source view and confirm edits are preserved.
+        rt.update(|s, _| s.instruction_editor_read_mode = false);
+        rt.frame(0.2);
+        rt.frame(0.216);
+        assert!(rt.find("modal-inst-body").is_some());
+        assert!(rt.state.instruction_body_edit.text.contains("Regra 60"));
     }
 }

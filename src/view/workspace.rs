@@ -2,15 +2,15 @@ use rune::{col, el, icon, row, text, El, ScrollSpec, Tx};
 use rune_kit::shell::{self, Toolbar};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, Select, SelectAppearance,
+    Menu, MenuItem, Placement, SegmentedControl, Select, SelectAppearance,
 };
 use rune_theme_opencode::icons;
 
-use crate::model::{RemoteReviewStatus, TranscriptEntry, TranscriptKind};
+use crate::model::{RemoteReviewStatus, ReviewSeverity, TranscriptEntry, TranscriptKind};
 use crate::state::{AppState, WorkspaceTab};
 use crate::view::{changes, mono_small, overview, review_tab, severity_pill, verdict_pill};
 
-pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
+pub fn toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
     let title = match (&s.active_pr, &s.selected_pr_key) {
         (Some(pr), _) => format!("{} #{}", pr.repo, pr.pull_request_number),
         (None, Some(key)) => key.replace('#', " #"),
@@ -18,19 +18,9 @@ pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
     };
 
     let is_generating = s.review_generating_key.is_some();
-    let use_remote_cta = s.is_remote_configured();
-    let review_busy = if use_remote_cta {
-        s.active_pr_remote_status.is_in_progress()
-    } else {
-        is_generating
-    };
-    let review_btn_label = if review_busy {
-        "Reviewing..."
-    } else if s.active_review.is_some() {
-        "Re-run Review"
-    } else {
-        "Run Review"
-    };
+    let remote_configured = s.is_remote_configured();
+    let remote_busy = s.active_pr_remote_status.is_in_progress();
+    let has_review = s.active_review.is_some();
 
     let mut actions = row().gap(6.0).center_y();
 
@@ -78,33 +68,143 @@ pub fn toolbar(s: &AppState, k: &Kit) -> Toolbar {
 
     if is_generating {
         actions = actions.child(
-            Button::new("Cancel")
+            Button::new("Stop")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
-                .icon(k.glyph.close)
                 .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.cancel_generate_review(tx))
                 .build(k)
                 .key("toolbar-cancel-review"),
         );
     }
 
-    actions = actions
-        .child(
-            Button::new(review_btn_label)
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Regular)
-                .icon(&icons::BRAIN)
-                .disabled(s.active_pr.is_none() || review_busy)
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                    if s.is_remote_configured() {
-                        s.trigger_remote_rereview(tx);
-                    } else {
-                        s.start_generate_review(tx);
-                    }
+    let review_control = if remote_configured {
+        let primary_label = if remote_busy {
+            "Cloud…"
+        } else if is_generating {
+            "Local…"
+        } else if has_review {
+            "Re-run Cloud"
+        } else {
+            "Run Cloud"
+        };
+
+        let local_agent_model = match s
+            .settings
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(model) => format!("{} ({model})", s.settings.code_agent.label()),
+            None => s.settings.code_agent.label().to_string(),
+        };
+        let codebase_mode = if s.settings.enable_local_codebase {
+            "Worktree"
+        } else {
+            "Diff only"
+        };
+        let local_desc = format!("{local_agent_model} · {codebase_mode}");
+
+        let primary_btn = Button::new(primary_label)
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::SERVER)
+            .disabled(s.active_pr.is_none() || remote_busy || is_generating)
+            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                s.review_menu_open = false;
+                s.trigger_remote_rereview(tx);
+            })
+            .build(k)
+            .key("toolbar-run-review");
+
+        let menu_trigger = IconButton::new(k.glyph.chevron_down)
+            .variant(IconButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .help("Choose Cloud or Local review")
+            .disabled(s.active_pr.is_none())
+            .on_press(|s: &mut AppState| {
+                s.review_menu_open = !s.review_menu_open;
+            })
+            .build(k)
+            .key("toolbar-review-menu-btn");
+
+        let local_item_label = if has_review {
+            "Re-run Locally"
+        } else {
+            "Run Locally"
+        };
+        let local_item_desc = match s.cloud_review_for_active_pr() {
+            Some(cloud) if cloud.findings.is_empty() => {
+                format!("{local_desc} · with Cloud context")
+            }
+            Some(cloud) => {
+                format!(
+                    "{local_desc} · considers {} cloud finding(s)",
+                    cloud.findings.len()
+                )
+            }
+            None => local_desc,
+        };
+
+        let review_menu = Menu::new("toolbar-review-menu")
+            .placement(Placement::BottomEnd)
+            .min_width(260.0)
+            .open(s.review_menu_open)
+            .on_close(|s: &mut AppState| s.review_menu_open = false)
+            .trigger(menu_trigger)
+            .item(
+                MenuItem::new(if has_review {
+                    "Re-run in Cloud"
+                } else {
+                    "Run in Cloud"
                 })
-                .build(k)
-                .key("toolbar-run-review"),
-        )
+                .icon(&icons::SERVER)
+                .description("Remote pre-review server")
+                .disabled(remote_busy || is_generating)
+                .on_select_tx(|s: &mut AppState, tx: &mut Tx| {
+                    s.review_menu_open = false;
+                    s.trigger_remote_rereview(tx);
+                }),
+            )
+            .item(
+                MenuItem::new(local_item_label)
+                    .icon(&icons::TERMINAL)
+                    .description(local_item_desc)
+                    .disabled(is_generating)
+                    .on_select_tx(|s: &mut AppState, tx: &mut Tx| {
+                        s.review_menu_open = false;
+                        s.start_generate_review(tx);
+                    }),
+            )
+            .build(k, layer);
+
+        row()
+            .gap(2.0)
+            .center_y()
+            .child(primary_btn)
+            .child(review_menu)
+    } else {
+        let local_label = if is_generating {
+            "Local…"
+        } else if has_review {
+            "Re-run Locally"
+        } else {
+            "Run Local Review"
+        };
+        Button::new(local_label)
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Regular)
+            .icon(&icons::TERMINAL)
+            .disabled(s.active_pr.is_none() || is_generating)
+            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                s.start_generate_review(tx);
+            })
+            .build(k)
+            .key("toolbar-run-review")
+    };
+
+    actions = actions
+        .child(review_control)
         .child(
             IconButton::new(&shell::INSPECTOR)
                 .variant(IconButtonVariant::GhostMuted)
@@ -403,9 +503,10 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.active_tab != crate::state::WorkspaceTab::Review
         && let Some(review) = &s.active_review
     {
-        meta_row = meta_row
-            .child(verdict_pill(k, review.verdict_recommendation))
-            .child(severity_pill(k, review.severity));
+        meta_row = meta_row.child(verdict_pill(k, review.verdict_recommendation));
+        if review.severity != ReviewSeverity::Info {
+            meta_row = meta_row.child(severity_pill(k, review.severity));
+        }
     }
 
     let subheader = col()
@@ -608,7 +709,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     root = root.child(body.grow(1.0).min_h(0.0));
 
-    if s.activity_drawer_open || s.review_generating_key.is_some() {
+    if s.activity_drawer_open {
         root = root.child(activity_drawer(s, k));
     }
 
@@ -664,7 +765,6 @@ fn activity_drawer(s: &AppState, k: &Kit) -> El {
                     Button::new("Cancel")
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .icon(k.glyph.close)
                         .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.cancel_generate_review(tx))
                         .build(k)
                         .key("drawer-cancel-review"),
@@ -674,14 +774,14 @@ fn activity_drawer(s: &AppState, k: &Kit) -> El {
                 IconButton::new(k.glyph.close)
                     .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
-                    .help("Close transcript drawer")
+                    .help("Hide transcript drawer")
                     .on_press(|s: &mut AppState| s.activity_drawer_open = false)
                     .build(k)
                     .key("close-activity-drawer"),
             )
         });
 
-    let mut list = col().w_full().padding(12.0).gap(6.0);
+    let mut list = col().w_full().padding(12.0).gap(8.0);
     if s.review_transcript.is_empty() {
         list = list.child(
             text("Waiting for agent stream events...")
@@ -697,13 +797,14 @@ fn activity_drawer(s: &AppState, k: &Kit) -> El {
     col()
         .key("activity-drawer")
         .w_full()
-        .h(168.0)
+        .h(184.0)
         .min_h(0.0)
         .fill(c.layer_01)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_base)
         .child(header)
         .child(
             col()
+                .w_full()
                 .scroll(ScrollSpec { stick_bottom: true })
                 .child(list)
                 .grow(1.0)
@@ -723,37 +824,51 @@ fn transcript_row(idx: usize, entry: &TranscriptEntry, k: &Kit) -> El {
         TranscriptKind::Output => ("OUTPUT", c.text_muted),
     };
 
-    let mut line = row()
-        .key(format!("tx-row-{idx}"))
-        .w_full()
-        .gap(8.0)
-        .items_start()
-        .child(
-            el().w(62.0).child(
-                text(tag)
-                    .font(mono_small(k))
-                    .color(tag_color),
-            ),
-        );
+    let mut body = col().grow(1.0).shrink().min_w(0.0).gap(3.0);
 
     if let TranscriptKind::Check {
         target: Some(target),
     } = &entry.kind
     {
-        line = line.child(
-            Badge::new(target.clone())
-                .variant(BadgeVariant::Subtle)
-                .build(k),
+        body = body.child(
+            row()
+                .self_start()
+                .min_w(0.0)
+                .shrink()
+                .px(6.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(c.layer_02)
+                .child(
+                    text(target.clone())
+                        .font(mono_small(k))
+                        .color(c.text_muted)
+                        .truncate_head()
+                        .min_w(0.0)
+                        .shrink(),
+                ),
         );
     }
 
-    line.child(
+    body = body.child(
         text(entry.text.clone())
             .font(k.ty.small)
             .color(c.text_base)
-            .grow(1.0)
-            .shrink()
-            .min_w(0.0)
+            .w_full()
             .wrap(),
-    )
+    );
+
+    row()
+        .key(format!("tx-row-{idx}"))
+        .w_full()
+        .gap(8.0)
+        .items_start()
+        .child(
+            el().w(58.0).pt(1.0).child(
+                text(tag)
+                    .font(mono_small(k))
+                    .color(tag_color),
+            ),
+        )
+        .child(body)
 }

@@ -4,6 +4,7 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
+use crate::model::ReviewSeverity;
 use crate::state::{AppState, WorkspaceTab};
 use crate::view::{mono_small, scroll_y, severity_pill, skeleton_bar, verdict_pill};
 
@@ -92,10 +93,49 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .padding(20.0)
         .gap(16.0);
 
-    // 1. AI Review Summary Banner (if available)
+    // 1. AI Summary Card (canonical home for the AI summary)
     if let Some(review) = &s.active_review {
         let findings_len = review.findings.len();
         let published_len = review.findings.iter().filter(|f| f.is_published()).count();
+        let mut meta_parts: Vec<String> = Vec::new();
+        if !review.model_label.trim().is_empty() {
+            meta_parts.push(review.model_label.trim().to_string());
+        }
+        if !review.reviewed_head_sha.is_empty() {
+            let short_sha =
+                &review.reviewed_head_sha[..review.reviewed_head_sha.len().min(7)];
+            meta_parts.push(short_sha.to_string());
+        }
+        let meta_text = meta_parts.join(" · ");
+
+        let mut header_left = row()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(icon(&icons::BRAIN, 16.0).color(c.text_accent))
+            .child(
+                text("AI Summary")
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base),
+            )
+            .child(verdict_pill(k, review.verdict_recommendation));
+        if review.severity != ReviewSeverity::Info {
+            header_left = header_left.child(severity_pill(k, review.severity));
+        }
+        if !meta_text.is_empty() {
+            header_left = header_left.child(
+                text(meta_text)
+                    .font(k.ty.small)
+                    .color(c.text_muted),
+            );
+        }
+
+        let review_btn_label = if findings_len > 0 {
+            format!("Findings ({findings_len})")
+        } else {
+            "AI Review".to_string()
+        };
+
         let mut review_card = col()
             .key("overview-ai-card")
             .w_full()
@@ -111,30 +151,13 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                     .justify_between()
                     .flex_wrap()
                     .gap(8.0)
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(icon(&icons::BRAIN, 16.0).color(c.text_accent))
-                            .child(
-                                text("AI Review Summary")
-                                    .font(k.ty.ui_medium)
-                                    .color(c.text_base),
-                            )
-                            .child(verdict_pill(k, review.verdict_recommendation))
-                            .child(severity_pill(k, review.severity))
-                            .child(
-                                Badge::new(review.model_label.clone())
-                                    .variant(BadgeVariant::Subtle)
-                                    .build(k),
-                            ),
-                    )
+                    .child(header_left)
                     .child(
                         row()
                             .gap(6.0)
                             .center_y()
                             .child(
-                                Button::new(format!("View Findings ({findings_len})"))
+                                Button::new(review_btn_label)
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
                                     .on_press(|s: &mut AppState| {
@@ -144,7 +167,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                                     .key("overview-goto-review"),
                             )
                             .child(
-                                Button::new("Inspect in Diff")
+                                Button::new("Inspect Diff")
                                     .variant(ButtonVariant::Neutral)
                                     .control_size(ControlSize::Small)
                                     .on_press(|s: &mut AppState| {
@@ -156,19 +179,22 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                     ),
             )
             .child(
-                text(review.summary.clone())
-                    .font(k.ty.body)
-                    .color(c.text_base)
-                    .wrap(),
-            )
-            .child(
+                Markdown::new(&review.summary)
+                    .selectable(true)
+                    .scroll_wide(true)
+                    .build(k)
+                    .key("overview-ai-summary-md"),
+            );
+
+        if findings_len > 0 {
+            review_card = review_card.child(
                 text(format!(
-                    "{findings_len} total findings · {published_len} published to GitHub · Reviewed commit {}",
-                    &review.reviewed_head_sha[..review.reviewed_head_sha.len().min(7)]
+                    "{findings_len} finding(s) · {published_len} published to GitHub"
                 ))
                 .font(k.ty.small)
                 .color(c.text_muted),
             );
+        }
 
         if review.diff_was_truncated {
             review_card = review_card.child(
@@ -250,6 +276,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     let mut files_list = col().w_full().gap(4.0);
     for (idx, f) in pr.files.iter().enumerate() {
         let path = f.path.clone();
+        let path_click = path.clone();
         let finding_count = s.pr_file_finding_counts.get(idx).copied().unwrap_or(0);
 
         let file_row = row()
@@ -265,8 +292,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
             .center_y()
             .justify_between()
             .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                s.active_tab = WorkspaceTab::Changes;
-                s.diff.scroll_to_file(idx, tx);
+                s.jump_to_file_in_diff(&path_click, tx);
             })
             .child(
                 row()

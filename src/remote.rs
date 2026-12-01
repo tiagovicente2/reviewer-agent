@@ -399,11 +399,18 @@ impl RemoteClient {
         self.get_json(&format!("{API_PREFIX}/me"), true)
     }
 
-    /// `POST /api/v1/me/preferences` — syncs per-user review language to the server.
-    pub fn update_preferences(&self, review_language: ReviewLanguage) -> RemoteResult<Value> {
+    /// `POST /api/v1/me/preferences` — syncs per-user review language and active custom instruction.
+    pub fn update_preferences(
+        &self,
+        review_language: ReviewLanguage,
+        custom_instructions: &str,
+    ) -> RemoteResult<Value> {
         self.post_json(
             &format!("{API_PREFIX}/me/preferences"),
-            Some(json!({ "reviewLanguage": review_language.as_str() })),
+            Some(json!({
+                "reviewLanguage": review_language.as_str(),
+                "customInstructions": custom_instructions.trim(),
+            })),
             true,
         )
     }

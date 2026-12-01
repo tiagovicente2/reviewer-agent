@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -21,8 +21,9 @@ use crate::process::{
 use crate::repo::{prepare_review_worktree, WorktreeSource};
 use crate::storage::{now_iso_timestamp, ReviewStore};
 
-pub const MAX_PROMPT_DIFF_CHARS: usize = 120_000;
-pub const MAX_WORKTREE_PROMPT_DIFF_CHARS: usize = 60_000;
+pub const MAX_PROMPT_DIFF_CHARS: usize = 160_000;
+pub const MAX_WORKTREE_PROMPT_DIFF_CHARS: usize = 140_000;
+const WORKTREE_DIFF_FILENAME: &str = ".reviewer-agent-pr.diff";
 const REVIEW_TIMEOUT_SECS: u64 = 600;
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(600);
 
@@ -417,6 +418,24 @@ pub fn build_system_prompt_with_context(
     has_codebase_access: bool,
     repo_guidelines: Option<&str>,
 ) -> String {
+    build_system_prompt_for_review(
+        language,
+        custom_instructions,
+        selected_instruction_id,
+        has_codebase_access,
+        repo_guidelines,
+        false,
+    )
+}
+
+pub fn build_system_prompt_for_review(
+    language: ReviewLanguage,
+    custom_instructions: &[CustomInstruction],
+    selected_instruction_id: Option<&str>,
+    has_codebase_access: bool,
+    repo_guidelines: Option<&str>,
+    has_prior_cloud_review: bool,
+) -> String {
     let mut sections = vec![
         "You are a staff-level software engineer performing a rigorous, high-signal pull request review.".to_string(),
         format!("Write all human-readable review fields in {}.", language.prompt_name()),
@@ -437,6 +456,12 @@ pub fn build_system_prompt_with_context(
         );
     }
 
+    if has_prior_cloud_review {
+        sections.push(
+            "A prior Cloud pre-review for this PR is included as context. Perform a complete, independent review of the entire pull request — do not limit your scope to the Cloud pre-review's findings or files:\n1. Inspect the full diff and relevant local codebase thoroughly to identify all real bugs, security risks, race conditions, broken edge cases, and regressions across all changed files.\n2. Consider the Cloud pre-review's findings and summary alongside your own analysis: verify claimed issues against the actual code, keep and refine confirmed bugs, dismiss false positives or weak nits (noting why in a `check` event), and include all newly discovered issues the Cloud pre-review missed.\n3. Emit the complete final authoritative review (confirmed + newly discovered findings, updated verdict, and concise 1-2 sentence summary) as NDJSON events.".to_string(),
+        );
+    }
+
     sections.push(
         r#"Output your review as newline-delimited JSON (NDJSON) events, one complete JSON object per line, with no surrounding markdown code fences:
 {"type":"progress","message":"Starting review..."}
@@ -444,7 +469,7 @@ pub fn build_system_prompt_with_context(
 {"type":"check","target":"path/to/file.rs","message":"What you verified in this file"}
 {"type":"finding","finding":{"id":"f-1","severity":"critical|high|medium|low|info","title":"Short title","filePath":"path/to/file.rs","lineStart":42,"lineEnd":45,"codeSnippet":null,"body":"Detailed explanation of the issue and impact","suggestedCommentBody":"Concise GitHub inline comment","fixSuggestion":null,"confidence":0.92}}
 {"type":"inline_comment","comment":{"path":"path/to/file.rs","line":45,"side":"RIGHT","body":"Concise GitHub inline comment"}}
-{"type":"summary","summary":"Overall assessment of the PR","publishableBody":"Concise top-level GitHub review comment","verdictRecommendation":"approve|comment|request_changes","severity":"critical|high|medium|low|info"}
+{"type":"summary","summary":"Concise 1-2 sentence assessment of the PR","publishableBody":"Short top-level GitHub comment (empty string when approving)","verdictRecommendation":"approve|comment|request_changes","severity":"critical|high|medium|low|info"}
 {"type":"done"}"#.to_string(),
     );
 
@@ -473,9 +498,79 @@ pub fn build_system_prompt_with_context(
     sections.join("\n\n")
 }
 
-fn is_noisy_lockfile_header(header_line: &str) -> bool {
-    let lower = header_line.to_ascii_lowercase();
-    [
+struct DiffFileSection<'a> {
+    path: String,
+    header: &'a str,
+    body: &'a str,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedDiff {
+    inline_text: String,
+    full_filtered_text: String,
+    omitted_files: Vec<String>,
+    any_file_partially_cut: bool,
+}
+
+impl PreparedDiff {
+    fn is_cut(&self) -> bool {
+        !self.omitted_files.is_empty() || self.any_file_partially_cut
+    }
+}
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn extract_diff_path(header_line: &str) -> String {
+    let trimmed = header_line.trim();
+    let rest = trimmed.strip_prefix("diff --git ").unwrap_or(trimmed);
+    if let Some((_, b_part)) = rest.rsplit_once(" b/") {
+        return b_part.trim_matches('"').to_string();
+    }
+    if let Some((_, b_part)) = rest.rsplit_once(" \"b/") {
+        return b_part.trim_end_matches('"').to_string();
+    }
+    rest.split_whitespace()
+        .last()
+        .unwrap_or(rest)
+        .trim_matches('"')
+        .trim_start_matches("b/")
+        .to_string()
+}
+
+fn split_diff_by_file(diff: &str) -> Option<Vec<DiffFileSection<'_>>> {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for line in diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            starts.push(offset);
+        }
+        offset += line.len();
+    }
+    if starts.is_empty() {
+        return None;
+    }
+
+    let mut sections = Vec::with_capacity(starts.len());
+    for (idx, &start) in starts.iter().enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(diff.len());
+        let body = &diff[start..end];
+        let header = body.lines().next().unwrap_or("");
+        let path = extract_diff_path(header);
+        sections.push(DiffFileSection { path, header, body });
+    }
+    Some(sections)
+}
+
+fn is_noisy_generated_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    const LOCKFILES: &[&str] = &[
         "package-lock.json",
         "pnpm-lock.yaml",
         "yarn.lock",
@@ -483,67 +578,313 @@ fn is_noisy_lockfile_header(header_line: &str) -> bool {
         "composer.lock",
         "poetry.lock",
         "gemfile.lock",
-    ]
-    .iter()
-    .any(|name| lower.contains(name))
+        "go.sum",
+        "flake.lock",
+        "podfile.lock",
+        "pubspec.lock",
+        "uv.lock",
+        "bun.lock",
+        "bun.lockb",
+    ];
+    if LOCKFILES.contains(&file_name) {
+        return true;
+    }
+
+    const NOISY_EXTENSIONS: &[&str] = &[
+        ".min.js",
+        ".min.css",
+        ".map",
+        ".snap",
+        ".svg",
+        ".woff",
+        ".woff2",
+        ".ttf",
+        ".eot",
+        ".ico",
+        ".pb.go",
+        ".g.dart",
+        ".freezed.dart",
+        ".generated.ts",
+        ".generated.js",
+    ];
+    if NOISY_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
+        return true;
+    }
+
+    const NOISY_SEGMENTS: &[&str] = &[
+        "dist",
+        "build",
+        "coverage",
+        "vendor",
+        "node_modules",
+        "__snapshots__",
+        "generated",
+    ];
+    lower
+        .split('/')
+        .any(|seg| NOISY_SEGMENTS.contains(&seg))
 }
 
-fn strip_noisy_lockfile_diffs(diff: &str) -> String {
-    if !diff.contains("diff --git ") {
-        return diff.to_string();
+fn file_review_priority(path: &str) -> u8 {
+    let lower = path.trim().to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+
+    const LOW_PRIORITY_EXTS: &[&str] = &[
+        ".md", ".txt", ".rst", ".json", ".yaml", ".yml", ".toml", ".xml", ".csv", ".sql",
+    ];
+    if LOW_PRIORITY_EXTS.iter().any(|ext| lower.ends_with(ext))
+        || lower.starts_with("docs/")
+        || lower.contains("/docs/")
+        || lower.contains("/fixtures/")
+        || lower.contains("/mocks/")
+        || file_name.starts_with("readme")
+        || file_name.starts_with("changelog")
+        || file_name.starts_with("license")
+    {
+        return 2;
     }
-    let mut out = String::with_capacity(diff.len().min(MAX_PROMPT_DIFF_CHARS + 1024));
-    let mut skipping = false;
-    for line in diff.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
-            if is_noisy_lockfile_header(line) {
-                skipping = true;
-                out.push_str(line.trim_end());
-                out.push_str("  # [lockfile diff omitted from prompt]\n");
-                continue;
+
+    if lower.starts_with("test/")
+        || lower.starts_with("tests/")
+        || lower.contains("/test/")
+        || lower.contains("/tests/")
+        || lower.contains("/__tests__/")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+        || file_name.contains("_test.")
+        || file_name.ends_with("test.php")
+        || file_name.ends_with("tests.php")
+        || file_name.ends_with("spec.php")
+    {
+        return 1;
+    }
+
+    0
+}
+
+fn truncate_at_char_boundary(text: &str, max_chars: usize) -> &str {
+    if text.len() <= max_chars {
+        return text;
+    }
+    let mut cut = max_chars;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &text[..cut]
+}
+
+fn prepare_prompt_diff(
+    diff: &str,
+    max_chars: usize,
+    patch_file_hint: Option<&str>,
+) -> PreparedDiff {
+    let Some(sections) = split_diff_by_file(diff) else {
+        if diff.len() <= max_chars {
+            return PreparedDiff {
+                inline_text: diff.to_string(),
+                full_filtered_text: diff.to_string(),
+                omitted_files: Vec::new(),
+                any_file_partially_cut: false,
+            };
+        }
+        let prefix = truncate_at_char_boundary(diff, max_chars);
+        let footer = match patch_file_hint {
+            Some(path) => format!(
+                "\n\n... [Inline diff exceeded budget; complete diff saved at `{path}` inside the worktree — inspect remaining changes via Read/Grep] ..."
+            ),
+            None => "\n\n... [Diff truncated due to size limit] ...".to_string(),
+        };
+        return PreparedDiff {
+            inline_text: format!("{prefix}{footer}"),
+            full_filtered_text: diff.to_string(),
+            omitted_files: Vec::new(),
+            any_file_partially_cut: true,
+        };
+    };
+
+    let mut real_files: Vec<DiffFileSection<'_>> = Vec::new();
+    let mut noisy_stubs: Vec<String> = Vec::new();
+    let mut full_filtered_text = String::with_capacity(diff.len().min(max_chars * 2 + 1024));
+
+    for section in sections {
+        if is_noisy_generated_path(&section.path) {
+            let stub = format!(
+                "{}  # [generated/lockfile diff omitted]\n",
+                section.header.trim_end()
+            );
+            full_filtered_text.push_str(&stub);
+            noisy_stubs.push(stub);
+        } else {
+            full_filtered_text.push_str(section.body);
+            real_files.push(section);
+        }
+    }
+
+    real_files.sort_by_key(|s| file_review_priority(&s.path));
+
+    let mut inline_text = String::with_capacity(full_filtered_text.len().min(max_chars + 1024));
+    let mut omitted_files: Vec<String> = Vec::new();
+    let mut any_file_partially_cut = false;
+
+    for section in real_files {
+        if inline_text.len() + section.body.len() <= max_chars {
+            inline_text.push_str(section.body);
+        } else if inline_text.is_empty() {
+            inline_text.push_str(truncate_at_char_boundary(section.body, max_chars));
+            any_file_partially_cut = true;
+            omitted_files.push(format!("{} (partially cut)", section.path));
+        } else {
+            omitted_files.push(section.path);
+        }
+    }
+
+    const MAX_NOISY_STUBS: usize = 30;
+    for stub in noisy_stubs.iter().take(MAX_NOISY_STUBS) {
+        inline_text.push_str(stub);
+    }
+    if noisy_stubs.len() > MAX_NOISY_STUBS {
+        inline_text.push_str(&format!(
+            "# ... [{} additional generated/lockfile diffs omitted]\n",
+            noisy_stubs.len() - MAX_NOISY_STUBS
+        ));
+    }
+
+    if !omitted_files.is_empty() || any_file_partially_cut {
+        const MAX_LISTED_OMITTED: usize = 60;
+        let listed: Vec<String> = omitted_files
+            .iter()
+            .take(MAX_LISTED_OMITTED)
+            .map(|p| format!("- {p}"))
+            .collect();
+        let extra = omitted_files.len().saturating_sub(MAX_LISTED_OMITTED);
+        match patch_file_hint {
+            Some(path) => {
+                inline_text.push_str(&format!(
+                    "\n\n... [Omitted {} file(s) from the inline diff to fit prompt budget — full filtered diff is saved at `{path}` inside the worktree; inspect these files directly via Read/Grep:]\n",
+                    omitted_files.len()
+                ));
             }
-            skipping = false;
+            None => {
+                inline_text.push_str(&format!(
+                    "\n\n... [Diff truncated due to size limit; {} file(s) omitted from inline diff:]\n",
+                    omitted_files.len()
+                ));
+            }
         }
-        if !skipping {
-            out.push_str(line);
+        inline_text.push_str(&listed.join("\n"));
+        if extra > 0 {
+            inline_text.push_str(&format!("\n- ... and {extra} more file(s)"));
         }
     }
+
+    PreparedDiff {
+        inline_text,
+        full_filtered_text,
+        omitted_files,
+        any_file_partially_cut,
+    }
+}
+
+fn format_prior_cloud_review_section(prior: &GeneratedReview) -> String {
+    const MAX_PRIOR_FINDINGS: usize = 25;
+    const MAX_PRIOR_CHARS: usize = 16_000;
+
+    let mut out = String::new();
+    out.push_str("\n## Cloud Pre-Review Context (Consider During Your Full Review)\n");
+    out.push_str(&format!(
+        "- **Verdict:** {} · **Severity:** {}",
+        prior.verdict_recommendation.label(),
+        prior.severity.label()
+    ));
+    if !prior.model_label.trim().is_empty() {
+        out.push_str(&format!(" · **Model:** {}", prior.model_label.trim()));
+    }
+    if !prior.reviewed_head_sha.trim().is_empty() {
+        let sha = prior.reviewed_head_sha.trim();
+        out.push_str(&format!(" · **Reviewed SHA:** `{}`", &sha[..sha.len().min(7)]));
+    }
+    out.push('\n');
+
+    if !prior.summary.trim().is_empty() {
+        out.push_str(&format!("- **Summary:** {}\n", prior.summary.trim()));
+    }
+
+    if prior.findings.is_empty() {
+        out.push_str("- **Findings:** None (Cloud pre-review reported 0 issues — perform a full independent review to ensure nothing was missed.)\n");
+    } else {
+        out.push_str(&format!("\n### Prior Cloud Findings ({})\n", prior.findings.len()));
+        for (idx, f) in prior.findings.iter().take(MAX_PRIOR_FINDINGS).enumerate() {
+            let loc = f.location_label();
+            let conf = (f.confidence.clamp(0.0, 1.0) * 100.0).round() as u32;
+            let mut block = format!(
+                "{}. [{} · {}%] `{}` — **{}** (`{}`)\n   {}\n",
+                idx + 1,
+                f.severity.label(),
+                conf,
+                loc,
+                f.title.trim(),
+                f.id.trim(),
+                f.body.trim()
+            );
+            if let Some(fix) = f
+                .fix_suggestion
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                block.push_str(&format!("   Suggested fix: {fix}\n"));
+            }
+            if out.len() + block.len() > MAX_PRIOR_CHARS {
+                out.push_str("... [remaining prior findings omitted for prompt budget]\n");
+                break;
+            }
+            out.push_str(&block);
+        }
+        if prior.findings.len() > MAX_PRIOR_FINDINGS {
+            out.push_str(&format!(
+                "... [{} additional prior findings omitted]\n",
+                prior.findings.len() - MAX_PRIOR_FINDINGS
+            ));
+        }
+    }
+
     out
 }
 
 pub fn build_user_prompt(details: &GitHubPullRequestDetails) -> (String, bool) {
-    build_user_prompt_for_mode(details, false)
+    build_user_prompt_with_prior(details, false, None)
 }
 
 pub fn build_user_prompt_for_mode(
     details: &GitHubPullRequestDetails,
     has_codebase_access: bool,
 ) -> (String, bool) {
-    let filtered_diff = strip_noisy_lockfile_diffs(&details.diff);
+    build_user_prompt_with_prior(details, has_codebase_access, None)
+}
+
+pub fn build_user_prompt_with_prior(
+    details: &GitHubPullRequestDetails,
+    has_codebase_access: bool,
+    prior_review: Option<&GeneratedReview>,
+) -> (String, bool) {
+    let (prompt, prepared) =
+        build_user_prompt_full(details, has_codebase_access, prior_review, None);
+    (prompt, !has_codebase_access && prepared.is_cut())
+}
+
+fn build_user_prompt_full(
+    details: &GitHubPullRequestDetails,
+    has_codebase_access: bool,
+    prior_review: Option<&GeneratedReview>,
+    patch_file_hint: Option<&str>,
+) -> (String, PreparedDiff) {
     let max_chars = if has_codebase_access {
         MAX_WORKTREE_PROMPT_DIFF_CHARS
     } else {
         MAX_PROMPT_DIFF_CHARS
     };
-    let truncated = filtered_diff.len() > max_chars;
-    let diff_text = if truncated {
-        let mut cut = max_chars;
-        while !filtered_diff.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let mut out = String::with_capacity(cut + 128);
-        out.push_str(&filtered_diff[..cut]);
-        if has_codebase_access {
-            out.push_str(
-                "\n\n... [Diff truncated in prompt to fit context; inspect remaining changed files directly in the worktree using Read/Grep] ...",
-            );
-        } else {
-            out.push_str("\n\n... [Diff truncated due to size limit] ...");
-        }
-        out
-    } else {
-        filtered_diff
-    };
+    let prepared = prepare_prompt_diff(&details.diff, max_chars, patch_file_hint);
+    let diff_text = &prepared.inline_text;
 
     let file_list = if details.files.is_empty() {
         "None listed".to_string()
@@ -589,6 +930,10 @@ pub fn build_user_prompt_for_mode(
         details.body.trim().to_string()
     };
 
+    let prior_section = prior_review
+        .map(format_prior_cloud_review_section)
+        .unwrap_or_default();
+
     let prompt = format!(
         r#"# Pull Request Metadata
 - **Repository:** `{repo}`
@@ -606,7 +951,7 @@ pub fn build_user_prompt_for_mode(
 
 ## Existing Review Threads (Avoid Duplicating These)
 {threads_section}
-
+{prior_section}
 ## Unified Diff
 ```diff
 {diff_text}
@@ -624,7 +969,7 @@ pub fn build_user_prompt_for_mode(
         del = details.deletions,
     );
 
-    (prompt, truncated)
+    (prompt, prepared)
 }
 
 // ---------------------------------------------------------------------------
@@ -647,12 +992,46 @@ pub fn generate_review_streaming_cancellable<F>(
     settings: &AppSettings,
     selected_instruction_id: Option<&str>,
     cancel: Option<&AtomicBool>,
+    on_progress: F,
+) -> Result<GeneratedReview, String>
+where
+    F: FnMut(TranscriptEntry, &str),
+{
+    generate_review_streaming_with_prior(
+        details,
+        settings,
+        selected_instruction_id,
+        None,
+        cancel,
+        on_progress,
+    )
+}
+
+pub fn generate_review_streaming_with_prior<F>(
+    details: &GitHubPullRequestDetails,
+    settings: &AppSettings,
+    selected_instruction_id: Option<&str>,
+    prior_review: Option<&GeneratedReview>,
+    cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<GeneratedReview, String>
 where
     F: FnMut(TranscriptEntry, &str),
 {
     let agent = settings.code_agent;
+    if let Some(prior) = prior_review {
+        on_progress(
+            TranscriptEntry {
+                kind: TranscriptKind::Status,
+                text: format!(
+                    "Running full local review with {} (considering Cloud pre-review: {} finding(s))...",
+                    agent.label(),
+                    prior.findings.len()
+                ),
+            },
+            "",
+        );
+    }
     let model = settings
         .model
         .as_deref()
@@ -724,15 +1103,41 @@ where
         .as_ref()
         .and_then(|w| w.repo_context_instructions.as_deref());
 
-    let system_prompt = build_system_prompt_with_context(
+    let has_codebase_access = worktree_path.is_some();
+    let patch_file_hint = has_codebase_access.then_some(WORKTREE_DIFF_FILENAME);
+    let system_prompt = build_system_prompt_for_review(
         settings.review_language,
         &settings.custom_instructions,
         selected_instruction_id,
-        worktree_path.is_some(),
+        has_codebase_access,
         repo_guidelines,
+        prior_review.is_some(),
     );
-    let (user_prompt, diff_was_truncated) =
-        build_user_prompt_for_mode(details, worktree_path.is_some());
+    let (user_prompt, prepared_diff) =
+        build_user_prompt_full(details, has_codebase_access, prior_review, patch_file_hint);
+
+    let mut patch_file_guard: Option<TempFileGuard> = None;
+    let mut patch_written = false;
+    if let Some(wt_path) = worktree_path
+        && prepared_diff.is_cut()
+    {
+        let diff_file_path = wt_path.join(WORKTREE_DIFF_FILENAME);
+        if fs::write(&diff_file_path, &prepared_diff.full_filtered_text).is_ok() {
+            patch_file_guard = Some(TempFileGuard(diff_file_path));
+            patch_written = true;
+            on_progress(
+                TranscriptEntry {
+                    kind: TranscriptKind::Status,
+                    text: format!(
+                        "Saved full filtered diff to `{WORKTREE_DIFF_FILENAME}` ({} file(s) moved out of inline prompt).",
+                        prepared_diff.omitted_files.len()
+                    ),
+                },
+                "",
+            );
+        }
+    }
+    let diff_was_truncated = prepared_diff.is_cut() && !(has_codebase_access && patch_written);
 
     on_progress(
         TranscriptEntry {
@@ -823,6 +1228,7 @@ where
         },
     )?;
 
+    drop(patch_file_guard);
     drop(worktree_guard);
 
     let remaining = emitted_line_buffer[emitted_cursor..].trim();
@@ -2410,5 +2816,101 @@ mod tests {
             inspect_agent_stream_line(CodeAgent::Codex, codex_start).as_slice(),
             [AgentStreamEvent::ToolUse { tool, target: Some(t) }] if tool == "command_execution" && t.contains("git show")
         ));
+    }
+
+    #[test]
+    fn prompts_include_cloud_pre_review_for_local_evaluation() {
+        let details = GitHubPullRequestDetails {
+            repo: "o/r".into(),
+            pull_request_number: 42,
+            title: "Guard allowance".into(),
+            head_sha: "abc1234567".into(),
+            diff: "diff --git a/src/a.rs b/src/a.rs\n+let x = 1;\n".into(),
+            ..Default::default()
+        };
+        let prior = GeneratedReview {
+            summary: "Cloud found one potential nil deref.".into(),
+            publishable_body: String::new(),
+            verdict_recommendation: VerdictRecommendation::RequestChanges,
+            severity: ReviewSeverity::High,
+            findings: vec![ReviewFinding {
+                id: "f-cloud-1".into(),
+                severity: ReviewSeverity::High,
+                title: "Possible unwrap panic".into(),
+                file_path: "src/a.rs".into(),
+                line_start: Some(12),
+                line_end: Some(14),
+                code_snippet: None,
+                body: "Unwrapping an empty option panics at runtime.".into(),
+                suggested_comment_body: None,
+                fix_suggestion: Some("Use unwrap_or_default()".into()),
+                confidence: 0.88,
+                publication: None,
+            }],
+            inline_comments: Vec::new(),
+            raw_output: String::new(),
+            model_label: "Pi (claude-sonnet-4-5)".into(),
+            generated_at: String::new(),
+            reviewed_head_sha: "abc1234567".into(),
+            diff_was_truncated: false,
+            context_mode: None,
+        };
+
+        let sys = build_system_prompt_for_review(
+            ReviewLanguage::En,
+            &[],
+            None,
+            true,
+            None,
+            true,
+        );
+        assert!(sys.contains("complete, independent review"));
+        assert!(sys.contains("dismiss false positives"));
+
+        let (user, truncated) = build_user_prompt_with_prior(&details, true, Some(&prior));
+        assert!(!truncated);
+        assert!(user.contains("## Cloud Pre-Review Context"));
+        assert!(user.contains("Possible unwrap panic"));
+        assert!(user.contains("src/a.rs:12-14"));
+        assert!(user.contains("Use unwrap_or_default()"));
+    }
+
+    #[test]
+    fn smart_diff_filters_noise_prioritizes_source_and_lists_omitted_files() {
+        let noisy_lock = format!(
+            "diff --git a/package-lock.json b/package-lock.json\n--- a/package-lock.json\n+++ b/package-lock.json\n+{}\n",
+            "x".repeat(500)
+        );
+        let noisy_snap = format!(
+            "diff --git a/src/__snapshots__/App.test.tsx.snap b/src/__snapshots__/App.test.tsx.snap\n+{}\n",
+            "s".repeat(500)
+        );
+        let docs_file = format!(
+            "diff --git a/docs/guide.md b/docs/guide.md\n--- a/docs/guide.md\n+++ b/docs/guide.md\n+{}\n",
+            "d".repeat(300)
+        );
+        let test_file = format!(
+            "diff --git a/tests/service_test.rs b/tests/service_test.rs\n--- a/tests/service_test.rs\n+++ b/tests/service_test.rs\n+{}\n",
+            "t".repeat(160)
+        );
+        let app_file = "diff --git a/src/service.rs b/src/service.rs\n--- a/src/service.rs\n+++ b/src/service.rs\n+pub fn pay() {}\n";
+
+        // 1. Noisy lockfile + snapshot alone should NOT cause truncation when real files fit.
+        let full_diff = format!("{noisy_lock}{noisy_snap}{docs_file}{test_file}{app_file}");
+        let fit = prepare_prompt_diff(&full_diff, 1_200, Some(WORKTREE_DIFF_FILENAME));
+        assert!(!fit.is_cut());
+        assert!(fit.inline_text.contains("src/service.rs"));
+        assert!(fit.inline_text.contains("generated/lockfile diff omitted"));
+        assert!(!fit.inline_text.contains(&"x".repeat(100)));
+
+        // 2. Under tight budget, source code (priority 0) and test (priority 1) fit before docs (priority 2).
+        let tight = prepare_prompt_diff(&full_diff, 440, Some(WORKTREE_DIFF_FILENAME));
+        assert!(tight.is_cut());
+        assert!(tight.inline_text.contains("pub fn pay() {}"));
+        assert!(tight.inline_text.contains("tests/service_test.rs"));
+        assert_eq!(tight.omitted_files, vec!["docs/guide.md".to_string()]);
+        assert!(tight.inline_text.contains(WORKTREE_DIFF_FILENAME));
+        assert!(tight.inline_text.contains("- docs/guide.md"));
+        assert!(tight.full_filtered_text.contains(&"d".repeat(300)));
     }
 }

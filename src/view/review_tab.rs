@@ -2,18 +2,18 @@ use rune::{col, icon, row, text, El, TextEdit, Tx};
 use rune_kit::diff::{FileDiff, LineKind};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, TextArea,
+    Markdown, SegmentedControl, TextArea, TextInput,
 };
 use rune_theme_opencode::icons;
 
 use crate::model::{
     FollowUpOrigin, FollowUpRole, FollowUpTarget, RemoteReviewStatus, ReviewFinding,
-    ReviewSeverity, ReviewSubmitEvent, TranscriptKind,
+    ReviewSeverity, ReviewSubmitEvent, TranscriptKind, VerdictRecommendation,
 };
 use crate::policy::{
     get_review_submission_policy, is_publishable_finding, ReviewSubmissionPolicyInput,
 };
-use crate::state::{find_file_index, ActiveModal, AppState, FindingFilter};
+use crate::state::{find_file_index, ActiveModal, AppState, FindingFilter, WorkspaceTab};
 use crate::view::settings::{remote_review_pill, tone_pill};
 use crate::view::{mono_small, scroll_y, severity_colors, severity_pill, verdict_pill};
 
@@ -241,13 +241,172 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         return empty_col.child(action_row);
     };
 
-    let mut content = col()
+    // Single-pass finding tallies
+    let mut actionable_count = 0usize;
+    let mut unpublished_actionable = 0usize;
+    let mut critical_high_count = 0usize;
+    let mut published_count = 0usize;
+    for f in &review.findings {
+        let publishable = is_publishable_finding(f);
+        let published = f.is_published();
+        if publishable {
+            actionable_count += 1;
+            if !published {
+                unpublished_actionable += 1;
+            }
+        }
+        if matches!(f.severity, ReviewSeverity::Critical | ReviewSeverity::High) {
+            critical_high_count += 1;
+        }
+        if published {
+            published_count += 1;
+        }
+    }
+
+    let policy = get_review_submission_policy(ReviewSubmissionPolicyInput {
+        verdict: Some(review.verdict_recommendation),
+        findings: &review.findings,
+        body: &s.review_body_edit.text,
+        unpublished_publishable_findings_count: unpublished_actionable,
+        submitting_review: s.submitting_review,
+        current_username: s.auth.username.as_deref(),
+        detail: Some(pr),
+        reviewed_head_sha: Some(review.reviewed_head_sha.as_str()),
+    });
+    // Check shared blockers for opening the Request Changes modal (comment is entered inside the modal)
+    let open_rc_policy = get_review_submission_policy(ReviewSubmissionPolicyInput {
+        verdict: Some(review.verdict_recommendation),
+        findings: &review.findings,
+        body: "draft",
+        unpublished_publishable_findings_count: unpublished_actionable,
+        submitting_review: s.submitting_review,
+        current_username: s.auth.username.as_deref(),
+        detail: Some(pr),
+        reviewed_head_sha: Some(review.reviewed_head_sha.as_str()),
+    });
+
+    // Zone 1: Top Slim Decision Bar
+    let mut left_pills = row()
+        .gap(8.0)
+        .center_y()
+        .flex_wrap()
+        .child(verdict_pill(k, review.verdict_recommendation));
+    if matches!(
+        review.severity,
+        ReviewSeverity::Critical | ReviewSeverity::High | ReviewSeverity::Medium
+    ) {
+        left_pills = left_pills.child(severity_pill(k, review.severity));
+    }
+    if (s.active_pr_remote_status.is_in_progress()
+        || s.active_pr_remote_status == RemoteReviewStatus::Failed)
+        && let Some(remote_pill) = remote_review_pill(k, s.active_pr_remote_status)
+    {
+        left_pills = left_pills.child(remote_pill.key("review-remote-status-badge"));
+    }
+
+    let mut meta_parts: Vec<String> = Vec::new();
+    if !review.model_label.trim().is_empty() {
+        meta_parts.push(review.model_label.trim().to_string());
+    }
+    if !review.reviewed_head_sha.is_empty() {
+        meta_parts.push(
+            review.reviewed_head_sha[..review.reviewed_head_sha.len().min(7)].to_string(),
+        );
+    }
+    if unpublished_actionable > 0 {
+        meta_parts.push(format!("{unpublished_actionable} to bundle"));
+    }
+    if !meta_parts.is_empty() {
+        left_pills = left_pills.child(
+            text(meta_parts.join(" · "))
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .key("review-context-mode-badge"),
+        );
+    }
+
+    let approve_is_primary =
+        policy.can_approve && review.verdict_recommendation == VerdictRecommendation::Approve;
+
+    let approve_btn = Button::new("Approve")
+        .variant(if approve_is_primary {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Neutral
+        })
+        .control_size(ControlSize::Regular)
+        .icon(&icons::CHECK)
+        .disabled(!policy.can_approve || s.submitting_review)
+        .on_press(|s: &mut AppState| {
+            s.modal = ActiveModal::ConfirmSubmitReview {
+                event: ReviewSubmitEvent::Approve,
+            };
+        })
+        .build(k)
+        .key("btn-approve-pr");
+
+    let request_changes_btn = Button::new("Request Changes")
+        .variant(if approve_is_primary {
+            ButtonVariant::Ghost
+        } else {
+            ButtonVariant::Submit
+        })
+        .control_size(ControlSize::Regular)
+        .disabled(!open_rc_policy.can_request_changes || s.submitting_review)
+        .on_press(|s: &mut AppState| {
+            s.modal = ActiveModal::ConfirmSubmitReview {
+                event: ReviewSubmitEvent::RequestChanges,
+            };
+        })
+        .build(k)
+        .key("btn-request-changes-pr");
+
+    let mut right_actions = row().gap(8.0).center_y().flex_wrap();
+    if approve_is_primary {
+        right_actions = right_actions.child(request_changes_btn).child(approve_btn);
+    } else {
+        right_actions = right_actions.child(approve_btn).child(request_changes_btn);
+    }
+
+    let blocker_hint = open_rc_policy
+        .request_changes_disabled_reason
+        .as_deref()
+        .or(policy.approve_disabled_reason.as_deref());
+
+    let mut decision_bar = col()
+        .key("review-decision-bar")
+        .w_full()
+        .px(20.0)
+        .py(12.0)
+        .gap(6.0)
+        .fill(c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_weak)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .flex_wrap()
+                .gap(10.0)
+                .child(left_pills)
+                .child(right_actions),
+        );
+    if let Some(hint) = blocker_hint {
+        decision_bar = decision_bar.child(
+            text(hint.to_string())
+                .font(k.ty.small)
+                .color(c.text_faint)
+                .wrap(),
+        );
+    }
+
+    // Zone 2: Middle Scrollable Content
+    let mut middle = col()
         .key("review-tab-content")
         .w_full()
-        .padding(18.0)
+        .padding(20.0)
         .gap(14.0);
 
-    // 1. Stale review warning if HEAD SHA changed
     if !review.reviewed_head_sha.is_empty()
         && !pr.head_sha.is_empty()
         && review.reviewed_head_sha != pr.head_sha
@@ -291,11 +450,11 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
                     .build(k)
                     .key("stale-rerun-btn"),
             );
-        content = content.child(stale_banner);
+        middle = middle.child(stale_banner);
     }
 
     if let Some(err) = &s.review_generation_error {
-        content = content.child(
+        middle = middle.child(
             row()
                 .key("review-gen-error-banner")
                 .w_full()
@@ -318,7 +477,7 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
     }
 
     if review.diff_was_truncated {
-        content = content.child(
+        middle = middle.child(
             row()
                 .key("diff-truncated-banner")
                 .w_full()
@@ -340,543 +499,374 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         );
     }
 
-    // 2. Verdict & Summary Card
-    let mut top_pills = row()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(verdict_pill(k, review.verdict_recommendation))
-        .child(severity_pill(k, review.severity));
-    if let Some(remote_pill) = remote_review_pill(k, s.active_pr_remote_status) {
-        top_pills = top_pills.child(remote_pill.key("review-remote-status-badge"));
-    }
-
-    let mut summary_meta_row = row().w_full().gap(8.0).center_y().flex_wrap();
-    if !review.model_label.trim().is_empty() {
-        summary_meta_row = summary_meta_row.child(
-            text(review.model_label.clone())
-                .font(k.ty.small)
-                .color(c.text_muted),
-        );
-    }
-    if !review.reviewed_head_sha.is_empty() {
-        if !review.model_label.trim().is_empty() {
-            summary_meta_row = summary_meta_row.child(
-                text("·").font(k.ty.small).color(c.text_faint),
-            );
-        }
-        summary_meta_row = summary_meta_row.child(
-            text(format!(
-                "SHA {}",
-                &review.reviewed_head_sha[..review.reviewed_head_sha.len().min(7)]
-            ))
-            .font(mono_small(k))
-            .color(c.text_faint)
-            .key("review-context-mode-badge"),
-        );
-    }
-
-    let mut summary_header = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .flex_wrap()
-        .gap(8.0)
-        .child(top_pills);
-    if s.is_remote_configured() {
-        summary_header = summary_header.child(
-            Button::new("Run Locally")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .icon(&icons::REFRESH)
-                .disabled(s.review_generating_key.is_some())
-                .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
-                    s.start_generate_review(tx);
-                })
-                .build(k)
-                .key("review-regenerate-btn"),
-        );
-    }
-
-    let summary_card = col()
-        .key("review-verdict-card")
-        .w_full()
-        .padding(16.0)
-        .gap(10.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_base)
-        .child(summary_header)
-        .child(summary_meta_row)
-        .child(
-            text(review.summary.clone())
-                .font(k.ty.body)
-                .color(c.text_base)
-                .wrap(),
-        );
-
-    // 3. Submit Review to GitHub Card (single-pass finding tallies)
-    let mut actionable_count = 0usize;
-    let mut unpublished_actionable = 0usize;
-    let mut critical_high_count = 0usize;
-    let mut published_count = 0usize;
-    for f in &review.findings {
-        let publishable = is_publishable_finding(f);
-        let published = f.is_published();
-        if publishable {
-            actionable_count += 1;
-            if !published {
-                unpublished_actionable += 1;
-            }
-        }
-        if matches!(f.severity, ReviewSeverity::Critical | ReviewSeverity::High) {
-            critical_high_count += 1;
-        }
-        if published {
-            published_count += 1;
-        }
-    }
-    let policy = get_review_submission_policy(ReviewSubmissionPolicyInput {
-        verdict: Some(review.verdict_recommendation),
-        findings: &review.findings,
-        body: &s.review_body_edit.text,
-        unpublished_publishable_findings_count: unpublished_actionable,
-        submitting_review: s.submitting_review,
-        current_username: s.auth.username.as_deref(),
-        detail: Some(pr),
-        reviewed_head_sha: Some(review.reviewed_head_sha.as_str()),
-    });
-
-    let mut reason_col = col().w_full().gap(2.0);
-    match (
-        policy.approve_disabled_reason.as_deref(),
-        policy.request_changes_disabled_reason.as_deref(),
-    ) {
-        (Some(a), Some(r)) if a == r => {
-            reason_col = reason_col.child(
-                text(a.to_string())
-                    .font(k.ty.small)
-                    .color(c.text_faint)
-                    .wrap(),
-            );
-        }
-        (a, r) => {
-            if let Some(a) = a {
-                reason_col = reason_col.child(
-                    text(format!("Approve: {a}"))
-                        .font(k.ty.small)
-                        .color(c.text_faint)
-                        .wrap(),
-                );
-            }
-            if let Some(r) = r {
-                reason_col = reason_col.child(
-                    text(format!("Request Changes: {r}"))
-                        .font(k.ty.small)
-                        .color(c.text_faint)
-                        .wrap(),
-                );
-            }
-            if a.is_none() && r.is_none() {
-                reason_col = reason_col.child(
-                    text("Reviews are never submitted without your confirmation.")
-                        .font(k.ty.small)
-                        .color(c.text_faint)
-                        .wrap(),
-                );
-            }
-        }
-    }
-
-    let submit_card = col()
-        .key("review-submit-card")
-        .w_full()
-        .padding(14.0)
-        .gap(10.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_weak)
-        .child(
+    if review.findings.is_empty() {
+        middle = middle.child(
             col()
+                .key("review-clean-empty")
                 .w_full()
-                .gap(4.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(icon(&icons::GITHUB, 15.0).color(c.icon_base))
-                        .child(
-                            text("Submit Review to GitHub")
-                                .font(k.ty.ui_medium)
-                                .color(c.text_base),
-                        ),
-                )
-                .child(
-                    text(if unpublished_actionable > 0 {
-                        format!(
-                            "{unpublished_actionable} unpublished finding(s) will be bundled with Request Changes"
-                        )
-                    } else {
-                        "Ready to submit top-level review".to_string()
-                    })
-                    .font(k.ty.small)
-                    .color(c.text_muted)
-                    .wrap(),
-                ),
-        )
-        .child(
-            TextArea::new(&s.review_body_edit)
-                .label("Review comment for GitHub")
-                .placeholder("Optional top-level comment for GitHub...")
-                .rows(4)
-                .width(None)
-                .on_edit(|s: &mut AppState| &mut s.review_body_edit)
-                .build(k)
-                .key("review-submit-body-input"),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    Button::new("Approve PR")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Regular)
-                        .icon(&icons::CHECK)
-                        .disabled(!policy.can_approve || s.submitting_review)
-                        .on_press(|s: &mut AppState| {
-                            s.modal = ActiveModal::ConfirmSubmitReview {
-                                event: ReviewSubmitEvent::Approve,
-                            };
-                        })
-                        .build(k)
-                        .key("btn-approve-pr"),
-                )
-                .child(
-                    Button::new("Request Changes")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Regular)
-                        .disabled(!policy.can_request_changes || s.submitting_review)
-                        .on_press(|s: &mut AppState| {
-                            s.modal = ActiveModal::ConfirmSubmitReview {
-                                event: ReviewSubmitEvent::RequestChanges,
-                            };
-                        })
-                        .build(k)
-                        .key("btn-request-changes-pr"),
-                ),
-        )
-        .child(reason_col);
-
-    // 4. Findings Filter & Cards
-    let filter_labels = [
-        format!("All ({})", review.findings.len()),
-        format!("Actionable ({actionable_count})"),
-        format!("High+ ({critical_high_count})"),
-        format!("Published ({published_count})"),
-    ];
-    let selected_filter = match s.finding_filter {
-        FindingFilter::All => Some(0),
-        FindingFilter::Actionable => Some(1),
-        FindingFilter::CriticalHigh => Some(2),
-        FindingFilter::Published => Some(3),
-    };
-
-    let filter_bar = row()
-        .w_full()
-        .center_y()
-        .justify_between()
-        .flex_wrap()
-        .gap(8.0)
-        .child(
-            text("Review Findings")
-                .font(k.ty.ui_medium)
-                .color(c.text_base),
-        )
-        .child(
-            SegmentedControl::new(&filter_labels, selected_filter)
-                .label("Filter findings")
-                .fit()
-                .on_pick(|s: &mut AppState, idx, _| {
-                    s.finding_filter = match idx {
-                        1 => FindingFilter::Actionable,
-                        2 => FindingFilter::CriticalHigh,
-                        3 => FindingFilter::Published,
-                        _ => FindingFilter::All,
-                    };
-                })
-                .build(k)
-                .key("findings-filter-segmented"),
-        );
-
-    let filtered_findings: Vec<&ReviewFinding> = review
-        .findings
-        .iter()
-        .filter(|f| match s.finding_filter {
-            FindingFilter::All => true,
-            FindingFilter::Actionable => is_publishable_finding(f),
-            FindingFilter::CriticalHigh => {
-                matches!(f.severity, ReviewSeverity::Critical | ReviewSeverity::High)
-            }
-            FindingFilter::Published => f.is_published(),
-        })
-        .collect();
-
-    let mut left_col = col()
-        .key("review-main-column")
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(14.0)
-        .child(summary_card)
-        .child(filter_bar);
-
-    if filtered_findings.is_empty() {
-        left_col = left_col.child(
-            col()
-                .w_full()
-                .padding(20.0)
-                .radius(k.radius.md)
-                .fill(c.layer_01)
-                .border(1.0, c.border_weak)
+                .py(56.0)
+                .px(24.0)
                 .center()
+                .gap(8.0)
+                .child(icon(&icons::CIRCLE_CHECK, 26.0).color(c.success.fg))
                 .child(
-                    text("No findings match the selected filter.")
+                    text("No issues found")
+                        .font(k.ty.body_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    text("No blocking issues detected. Read the full AI summary in Overview.")
                         .font(k.ty.ui)
                         .color(c.text_muted),
+                )
+                .child(
+                    Button::new("View Summary in Overview")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            s.active_tab = WorkspaceTab::Overview;
+                        })
+                        .build(k)
+                        .key("review-goto-overview-btn"),
                 ),
         );
     } else {
-        for finding in filtered_findings {
-            left_col = left_col.child(render_review_finding_card(s, finding, k));
-        }
-    }
-
-    let right_rail = col()
-        .key("review-action-rail")
-        .w(320.0)
-        .gap(14.0)
-        .child(submit_card)
-        .child(render_followup_card(s, k));
-
-    content = content.child(
-        row()
-            .key("review-two-column-body")
+        let mut findings_header = row()
             .w_full()
-            .gap(16.0)
-            .items_start()
-            .child(left_col)
-            .child(right_rail),
-    );
+            .center_y()
+            .justify_between()
+            .flex_wrap()
+            .gap(8.0)
+            .child(
+                text(format!("Findings ({})", review.findings.len()))
+                    .font(k.ty.ui_medium)
+                    .color(c.text_base),
+            );
 
-    scroll_y(content)
-        .key("review-tab-scroll")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-}
-
-fn render_followup_card(s: &AppState, k: &Kit) -> El {
-    let c = &k.c;
-    let target_idx = match s.follow_up_target {
-        FollowUpTarget::RemoteSession => Some(0),
-        FollowUpTarget::LocalFork => Some(1),
-    };
-    let target_seg = SegmentedControl::new(&["Cloud", "Local"], target_idx)
-        .label("Follow-up target")
-        .fit()
-        .on_pick(|s: &mut AppState, idx, _| {
-            s.follow_up_target = match idx {
-                1 => FollowUpTarget::LocalFork,
-                _ => FollowUpTarget::RemoteSession,
+        if review.findings.len() > 1 || s.finding_filter != FindingFilter::All {
+            let filter_labels = [
+                format!("All ({})", review.findings.len()),
+                format!("Actionable ({actionable_count})"),
+                format!("High+ ({critical_high_count})"),
+                format!("Published ({published_count})"),
+            ];
+            let selected_filter = match s.finding_filter {
+                FindingFilter::All => Some(0),
+                FindingFilter::Actionable => Some(1),
+                FindingFilter::CriticalHigh => Some(2),
+                FindingFilter::Published => Some(3),
             };
-        })
-        .build(k)
-        .key("followup-target-segmented");
-
-    let mut card = col()
-        .key("review-followup-card")
-        .w_full()
-        .padding(16.0)
-        .gap(12.0)
-        .radius(k.radius.md)
-        .fill(c.layer_01)
-        .border(1.0, c.border_weak)
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .flex_wrap()
-                .gap(8.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(icon(&icons::SPEECH_BUBBLE, 16.0).color(c.text_accent))
-                        .child(
-                            text("Ask AI")
-                                .font(k.ty.ui_medium)
-                                .color(c.text_base),
-                        )
-                        .children((!s.active_follow_ups.is_empty()).then(|| {
-                            Badge::new(format!("{}", s.active_follow_ups.len()))
-                                .variant(BadgeVariant::Subtle)
-                                .build(k)
-                        })),
-                )
-                .child(target_seg),
-        );
-
-    if !s.active_follow_ups.is_empty() || s.follow_up_sending {
-        let mut thread = col().key("followup-thread").w_full().gap(8.0);
-        for (idx, msg) in s.active_follow_ups.iter().enumerate() {
-            let is_user = msg.role == FollowUpRole::User;
-            let origin_pill = match msg.origin {
-                FollowUpOrigin::Remote => tone_pill(k, "Cloud", &c.info),
-                FollowUpOrigin::Local => tone_pill(k, "Local", &c.success),
-            };
-            thread = thread.child(
-                col()
-                    .key(format!("followup-msg-{idx}-{}", msg.id))
-                    .w_full()
-                    .padding(10.0)
-                    .gap(6.0)
-                    .radius(k.radius.sm)
-                    .fill(if is_user { c.layer_02 } else { c.bg_base })
-                    .border(0.5, c.border_weak)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .justify_between()
-                            .gap(8.0)
-                            .child(
-                                row()
-                                    .gap(6.0)
-                                    .center_y()
-                                    .child(
-                                        text(if is_user { "You" } else { "AI Reviewer" })
-                                            .font(k.ty.small_medium)
-                                            .color(if is_user {
-                                                c.text_base
-                                            } else {
-                                                c.text_accent
-                                            }),
-                                    )
-                                    .child(origin_pill),
-                            )
-                            .children((!msg.created_at.trim().is_empty()).then(|| {
-                                text(msg.created_at.clone())
-                                    .font(mono_small(k))
-                                    .color(c.text_faint)
-                            })),
-                    )
-                    .child(
-                        text(msg.text.clone())
-                            .font(k.ty.ui)
-                            .color(c.text_base)
-                            .wrap(),
-                    ),
+            findings_header = findings_header.child(
+                SegmentedControl::new(&filter_labels, selected_filter)
+                    .label("Filter findings")
+                    .fit()
+                    .on_pick(|s: &mut AppState, idx, _| {
+                        s.finding_filter = match idx {
+                            1 => FindingFilter::Actionable,
+                            2 => FindingFilter::CriticalHigh,
+                            3 => FindingFilter::Published,
+                            _ => FindingFilter::All,
+                        };
+                    })
+                    .build(k)
+                    .key("findings-filter-segmented"),
             );
         }
 
-        if s.follow_up_sending {
-            let status_line = s
-                .follow_up_status
-                .as_deref()
-                .unwrap_or("Streaming response…");
-            let mut live_box = col()
-                .key("followup-streaming-box")
+        let filtered_findings: Vec<&ReviewFinding> = review
+            .findings
+            .iter()
+            .filter(|f| match s.finding_filter {
+                FindingFilter::All => true,
+                FindingFilter::Actionable => is_publishable_finding(f),
+                FindingFilter::CriticalHigh => {
+                    matches!(f.severity, ReviewSeverity::Critical | ReviewSeverity::High)
+                }
+                FindingFilter::Published => f.is_published(),
+            })
+            .collect();
+
+        middle = middle.child(findings_header);
+
+        if filtered_findings.is_empty() {
+            middle = middle.child(
+                row()
+                    .w_full()
+                    .py(24.0)
+                    .center()
+                    .gap(8.0)
+                    .child(
+                        text("No findings in this filter.")
+                            .font(k.ty.ui)
+                            .color(c.text_muted),
+                    )
+                    .child(
+                        Button::new("Show all")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut AppState| {
+                                s.finding_filter = FindingFilter::All;
+                            })
+                            .build(k)
+                            .key("findings-reset-filter-btn"),
+                    ),
+            );
+        } else {
+            for finding in filtered_findings {
+                middle = middle.child(render_review_finding_card(s, finding, k));
+            }
+        }
+    }
+
+    if !s.active_follow_ups.is_empty() || s.follow_up_sending {
+        middle = middle.child(render_followup_thread(s, k));
+    }
+
+    // Zone 3: Bottom Pinned Slim Ask AI Composer Bar (hidden while a review is actively running)
+    let review_busy =
+        s.review_generating_key.is_some() || s.active_pr_remote_status.is_in_progress();
+    let mut tab_root = col()
+        .key("review-tab-root")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(decision_bar)
+        .child(
+            scroll_y(middle)
+                .key("review-tab-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0),
+        );
+    if !review_busy && !s.activity_drawer_open {
+        tab_root = tab_root.child(render_followup_composer(s, k));
+    }
+    tab_root
+}
+
+fn render_followup_thread(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let mut thread = col()
+        .key("followup-thread")
+        .w_full()
+        .pt(16.0)
+        .gap(10.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(icon(&icons::SPEECH_BUBBLE, 14.0).color(c.text_accent))
+                .child(
+                    text("Follow-up")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .children((!s.active_follow_ups.is_empty()).then(|| {
+                    Badge::new(format!("{}", s.active_follow_ups.len()))
+                        .variant(BadgeVariant::Subtle)
+                        .build(k)
+                })),
+        );
+
+    for (idx, msg) in s.active_follow_ups.iter().enumerate() {
+        let is_user = msg.role == FollowUpRole::User;
+        let origin_pill = match msg.origin {
+            FollowUpOrigin::Remote => tone_pill(k, "Cloud", &c.info),
+            FollowUpOrigin::Local => tone_pill(k, "Local", &c.success),
+        };
+        thread = thread.child(
+            col()
+                .key(format!("followup-msg-{idx}-{}", msg.id))
                 .w_full()
                 .padding(10.0)
                 .gap(6.0)
                 .radius(k.radius.sm)
-                .fill(c.info.bg)
-                .border(0.5, c.info.border)
+                .fill(if is_user { c.layer_02 } else { c.layer_01 })
+                .border(0.5, c.border_weak)
                 .child(
                     row()
-                        .gap(6.0)
+                        .w_full()
                         .center_y()
-                        .child(icon(&icons::REFRESH, 12.0).color(c.info.fg))
+                        .justify_between()
+                        .gap(8.0)
                         .child(
-                            text(status_line.to_string())
-                                .font(k.ty.small_medium)
-                                .color(c.info.fg)
-                                .wrap(),
-                        ),
-                );
-            if !s.follow_up_streaming_text.trim().is_empty() {
-                live_box = live_box.child(
-                    text(s.follow_up_streaming_text.clone())
-                        .font(k.ty.ui)
-                        .color(c.text_base)
-                        .wrap(),
-                );
-            }
-            thread = thread.child(live_box);
-        }
-
-        card = card.child(thread);
+                            row()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    text(if is_user { "You" } else { "AI Reviewer" })
+                                        .font(k.ty.small_medium)
+                                        .color(if is_user {
+                                            c.text_base
+                                        } else {
+                                            c.text_accent
+                                        }),
+                                )
+                                .child(origin_pill),
+                        )
+                        .children((!msg.created_at.trim().is_empty()).then(|| {
+                            text(msg.created_at.clone())
+                                .font(mono_small(k))
+                                .color(c.text_faint)
+                        })),
+                )
+                .child(
+                    Markdown::new(&msg.text)
+                        .selectable(true)
+                        .scroll_wide(true)
+                        .build(k)
+                        .key(format!("followup-md-{idx}-{}", msg.id)),
+                ),
+        );
     }
 
-    let placeholder = match s.follow_up_target {
-        FollowUpTarget::RemoteSession => "Ask a follow-up question…",
-        FollowUpTarget::LocalFork => "Ask using local repository files…",
+    if s.follow_up_sending {
+        let status_line = s
+            .follow_up_status
+            .as_deref()
+            .unwrap_or("Streaming response…");
+        let mut live_box = col()
+            .key("followup-streaming-box")
+            .w_full()
+            .padding(10.0)
+            .gap(6.0)
+            .radius(k.radius.sm)
+            .fill(c.info.bg)
+            .border(0.5, c.info.border)
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::REFRESH, 12.0).color(c.info.fg))
+                    .child(
+                        text(status_line.to_string())
+                            .font(k.ty.small_medium)
+                            .color(c.info.fg)
+                            .wrap(),
+                    ),
+            );
+        if !s.follow_up_streaming_text.trim().is_empty() {
+            live_box = live_box.child(
+                Markdown::new(&s.follow_up_streaming_text)
+                    .selectable(true)
+                    .scroll_wide(true)
+                    .build(k)
+                    .key("followup-streaming-md"),
+            );
+        }
+        thread = thread.child(live_box);
+    }
+
+    thread
+}
+
+fn render_followup_composer(s: &AppState, k: &Kit) -> El {
+    let c = &k.c;
+    let remote_configured = s.is_remote_configured();
+    let effective_target = if remote_configured {
+        s.follow_up_target
+    } else {
+        FollowUpTarget::LocalFork
+    };
+
+    let placeholder = match effective_target {
+        FollowUpTarget::RemoteSession => "Ask AI a follow-up about this PR…",
+        FollowUpTarget::LocalFork => "Ask AI using local repository files…",
     };
 
     let can_send = !s.follow_up_edit.text.trim().is_empty()
-        && match s.follow_up_target {
-            FollowUpTarget::RemoteSession => s.is_remote_configured(),
+        && match effective_target {
+            FollowUpTarget::RemoteSession => remote_configured,
             FollowUpTarget::LocalFork => !s.follow_up_sending,
         };
-    let send_label = if s.follow_up_sending && s.follow_up_target == FollowUpTarget::RemoteSession {
-        "Steer Session"
-    } else if s.follow_up_target == FollowUpTarget::LocalFork {
-        "Ask Local"
-    } else {
-        "Ask Cloud"
-    };
+    let send_label =
+        if s.follow_up_sending && effective_target == FollowUpTarget::RemoteSession {
+            "Steer"
+        } else {
+            "Ask"
+        };
 
-    let mut composer_actions = row().gap(8.0).center_y();
+    let input = TextInput::new(&s.follow_up_edit)
+        .label("Ask AI follow-up")
+        .placeholder(placeholder)
+        .leading_icon(&icons::SPEECH_BUBBLE)
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.follow_up_edit)
+        .on_submit(|s: &mut AppState, tx: &mut Tx| {
+            if !s.is_remote_configured() {
+                s.follow_up_target = FollowUpTarget::LocalFork;
+            }
+            let can = !s.follow_up_edit.text.trim().is_empty()
+                && match s.follow_up_target {
+                    FollowUpTarget::RemoteSession => s.is_remote_configured(),
+                    FollowUpTarget::LocalFork => !s.follow_up_sending,
+                };
+            if can {
+                s.send_follow_up(tx);
+            }
+        })
+        .build(k)
+        .key("followup-composer-input")
+        .grow(1.0)
+        .min_w(0.0);
+
+    let mut bar = row()
+        .key("review-followup-bar")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(c.layer_01)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak)
+        .child(input);
+
+    if remote_configured {
+        let target_idx = match s.follow_up_target {
+            FollowUpTarget::RemoteSession => Some(0),
+            FollowUpTarget::LocalFork => Some(1),
+        };
+        bar = bar.child(
+            SegmentedControl::new(&["Cloud", "Local"], target_idx)
+                .label("Follow-up target")
+                .fit()
+                .on_pick(|s: &mut AppState, idx, _| {
+                    s.follow_up_target = match idx {
+                        1 => FollowUpTarget::LocalFork,
+                        _ => FollowUpTarget::RemoteSession,
+                    };
+                })
+                .build(k)
+                .key("followup-target-segmented"),
+        );
+    }
+
     if s.follow_up_sending {
-        composer_actions = composer_actions.child(
+        bar = bar.child(
             Button::new("Cancel")
-                .variant(ButtonVariant::Neutral)
+                .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .icon(k.glyph.close)
                 .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.cancel_follow_up(tx))
                 .build(k)
                 .key("followup-cancel-btn"),
         );
     }
-    composer_actions = composer_actions.child(
+
+    bar.child(
         Button::new(send_label)
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
-            .icon(if s.follow_up_target == FollowUpTarget::LocalFork {
-                &icons::FORK
-            } else {
-                &icons::SERVER
-            })
             .disabled(!can_send)
-            .on_press_tx(|s: &mut AppState, tx: &mut Tx| s.send_follow_up(tx))
+            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+                if !s.is_remote_configured() {
+                    s.follow_up_target = FollowUpTarget::LocalFork;
+                }
+                s.send_follow_up(tx);
+            })
             .build(k)
             .key("followup-send-btn"),
-    );
-
-    card.child(
-        TextArea::new(&s.follow_up_edit)
-            .label("Follow-up prompt")
-            .placeholder(placeholder)
-            .rows(2)
-            .width(None)
-            .on_edit(|s: &mut AppState| &mut s.follow_up_edit)
-            .build(k)
-            .key("followup-composer-input"),
     )
-    .child(row().w_full().center_y().justify_end().child(composer_actions))
 }
 
 struct ExcerptLine {
@@ -1151,21 +1141,7 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
     let f_id_pub = finding.id.clone();
     let is_editing = matches!(&s.review_finding_edit, Some((id, _)) if id == &finding.id);
 
-    let mut actions = row().gap(6.0).center_y();
-    if !finding.file_path.is_empty() {
-        actions = actions.child(
-            Button::new(finding.location_label())
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .icon(&icons::CODE)
-                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
-                    s.jump_to_finding_in_diff(&f_id_jump, tx);
-                })
-                .build(k)
-                .key(format!("jump-diff-{}", finding.id)),
-        );
-    }
-
+    let mut actions = row().gap(6.0).center_y().flex_wrap();
     if finding.is_published() {
         actions = actions.child(
             Badge::new("Published")
@@ -1235,6 +1211,46 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
         );
     }
 
+    let title_row = row()
+        .w_full()
+        .items_start()
+        .gap(8.0)
+        .child(severity_pill(k, finding.severity))
+        .child(
+            text(finding.title.clone())
+                .font(k.ty.ui_medium)
+                .color(c.text_base)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            Badge::new(format!("{confidence_pct}%"))
+                .variant(BadgeVariant::Subtle)
+                .build(k),
+        );
+
+    let mut meta_row = row()
+        .w_full()
+        .center_y()
+        .justify_between()
+        .flex_wrap()
+        .gap(8.0);
+    if !finding.file_path.is_empty() {
+        meta_row = meta_row.child(
+            Button::new(finding.location_label())
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .icon(&icons::CODE)
+                .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+                    s.jump_to_finding_in_diff(&f_id_jump, tx);
+                })
+                .build(k)
+                .key(format!("jump-diff-{}", finding.id)),
+        );
+    }
+    meta_row = meta_row.child(actions);
+
     let mut card = col()
         .key(format!("review-card-{}", finding.id))
         .w_full()
@@ -1243,41 +1259,13 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
         .radius(k.radius.md)
         .fill(c.layer_01)
         .border(1.0, border_col)
+        .child(col().w_full().gap(6.0).child(title_row).child(meta_row))
         .child(
-            row()
-                .w_full()
-                .center_y()
-                .justify_between()
-                .flex_wrap()
-                .gap(8.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(severity_pill(k, finding.severity))
-                        .child(
-                            text(finding.title.clone())
-                                .font(k.ty.ui_medium)
-                                .color(c.text_base)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .wrap(),
-                        )
-                        .child(
-                            Badge::new(format!("{confidence_pct}%"))
-                                .variant(BadgeVariant::Subtle)
-                                .build(k),
-                        ),
-                )
-                .child(actions),
-        )
-        .child(
-            text(finding.body.clone())
-                .font(k.ty.body)
-                .color(c.text_base)
-                .wrap(),
+            Markdown::new(&finding.body)
+                .selectable(true)
+                .scroll_wide(true)
+                .build(k)
+                .key(format!("review-finding-body-md-{}", finding.id)),
         );
 
     if let Some(code_preview) = render_finding_code_preview(s, finding, border_col, k) {
@@ -1385,10 +1373,11 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
                         .color(c.success.fg),
                 )
                 .child(
-                    text(fix.to_string())
-                        .font(mono_small(k))
-                        .color(c.text_base)
-                        .wrap(),
+                    Markdown::new(fix)
+                        .selectable(true)
+                        .scroll_wide(true)
+                        .build(k)
+                        .key(format!("review-finding-fix-md-{}", finding.id)),
                 ),
         );
     }

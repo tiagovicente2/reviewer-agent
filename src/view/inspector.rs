@@ -7,7 +7,7 @@ use rune_kit::{
 use rune_theme_opencode::icons;
 
 use crate::model::GitHubPullRequestDetails;
-use crate::state::{find_file_index, AppState, FileMeta, InspectorTab, WorkspaceTab};
+use crate::state::{find_file_index, AppState, FileMeta, InspectorTab};
 use crate::view::{mono_small, scroll_y, severity_pill, skeleton_bar};
 
 fn file_node_label(n: &FileNode<FileMeta>) -> &str {
@@ -128,11 +128,8 @@ fn render_files_tab(s: &AppState, k: &Kit) -> El {
         item
     })
     .on_select(|s: &mut AppState, id: &str, tx: &mut Tx| {
-        if let Some(file_idx) = find_file_index(s.diff.files(), id) {
-            s.active_tab = WorkspaceTab::Changes;
-            s.diff.scroll_to_file(file_idx, tx);
-        } else if s.diff_loading {
-            s.active_tab = WorkspaceTab::Changes;
+        if find_file_index(s.diff.files(), id).is_some() || s.diff_loading {
+            s.jump_to_file_in_diff(id, tx);
         }
     })
     .build(s, k)

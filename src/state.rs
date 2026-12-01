@@ -12,7 +12,7 @@ use rune_kit::toast_stack::{ToastEffect, ToastEvent, ToastStack};
 use rune_kit::{FileNode, FileTree, TreeModel};
 
 use crate::agent::{
-    cached_models_if_fresh, default_model_for_agent, generate_review_streaming_cancellable,
+    cached_models_if_fresh, default_model_for_agent, generate_review_streaming_with_prior,
     list_agent_availability, list_available_models, list_available_models_preview,
     run_local_followup_with_fork_cancellable, LocalFollowUpEvent,
 };
@@ -42,7 +42,10 @@ use crate::remote::{
 };
 use crate::storage::{
     clear_all_caches, export_review_to_file, load_app_settings, load_cache_stats,
-    now_iso_timestamp, save_app_settings, save_app_settings_async, PullRequestCache, ReviewStore,
+    load_panel_layout, now_iso_timestamp, save_app_settings, save_app_settings_async,
+    save_panel_layout_async, PanelLayoutState, PullRequestCache, ReviewStore,
+    INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH, SIDEBAR_DEFAULT_WIDTH,
+    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -91,6 +94,12 @@ impl InspectorTab {
             Self::Reviewers => "Reviewers",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDiffJump {
+    pub path: String,
+    pub target_line: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -319,6 +328,7 @@ pub struct AppState {
     pub screen: Screen,
     pub sidebar: PaneState,
     pub inspector: PaneState,
+    pub last_saved_panel_layout: PanelLayoutState,
     pub active_tab: WorkspaceTab,
     pub inspector_tab: InspectorTab,
     pub activity_drawer_open: bool,
@@ -329,8 +339,10 @@ pub struct AppState {
     pub settings_model_edit: TextEdit,
     pub instruction_name_edit: TextEdit,
     pub instruction_body_edit: TextEdit,
+    pub instruction_editor_read_mode: bool,
     pub selected_instruction_id: Option<String>,
     pub instruction_select_open: bool,
+    pub review_menu_open: bool,
     pub onboarding_step: usize,
     pub settings_tab: SettingsTab,
     pub settings_model_filter_edit: TextEdit,
@@ -369,6 +381,7 @@ pub struct AppState {
     pub active_pr: Option<GitHubPullRequestDetails>,
     pub diff: DiffState,
     pub pending_diff: Option<(String, String, Option<String>)>,
+    pub pending_diff_jump: Option<PendingDiffJump>,
     pub parsed_diff_cache: HashMap<String, Vec<FileDiff>>,
     pub parsed_diff_order: VecDeque<String>,
     pub file_tree: TreeModel<FileNode<FileMeta>>,
@@ -424,6 +437,7 @@ pub struct AppState {
     pub active_pr_remote_status: RemoteReviewStatus,
     pub active_pr_has_remote_session: bool,
     pub active_pr_remote_review_error: Option<String>,
+    pub active_pr_remote_review: Option<GeneratedReview>,
 
     // Follow-up conversation (remote session or local fork)
     pub active_follow_ups: Vec<FollowUpMessage>,
@@ -467,10 +481,25 @@ impl Default for AppState {
         let remote_server_url_edit =
             TextEdit::new(settings.remote_server_url.clone().unwrap_or_default());
 
+        let layout = load_panel_layout();
+        let mut sidebar = PaneState::new(SIDEBAR_DEFAULT_WIDTH)
+            .range(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+            .with_width(layout.sidebar_width as f32);
+        if !layout.sidebar_open {
+            sidebar = sidebar.collapsed();
+        }
+        let mut inspector = PaneState::new(INSPECTOR_DEFAULT_WIDTH)
+            .range(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH)
+            .with_width(layout.inspector_width as f32);
+        if !layout.inspector_open {
+            inspector = inspector.collapsed();
+        }
+
         Self {
             screen,
-            sidebar: PaneState::new(280.0).range(220.0, 400.0),
-            inspector: PaneState::new(280.0).range(220.0, 420.0),
+            sidebar,
+            inspector,
+            last_saved_panel_layout: layout,
             active_tab: WorkspaceTab::Overview,
             inspector_tab: InspectorTab::Reviewers,
             activity_drawer_open: false,
@@ -480,8 +509,10 @@ impl Default for AppState {
             settings_model_edit,
             instruction_name_edit: TextEdit::new(""),
             instruction_body_edit: TextEdit::new(""),
+            instruction_editor_read_mode: false,
             selected_instruction_id,
             instruction_select_open: false,
+            review_menu_open: false,
             onboarding_step: 0,
             settings_tab: SettingsTab::General,
             settings_model_filter_edit: TextEdit::new(""),
@@ -522,6 +553,7 @@ impl Default for AppState {
             active_pr: None,
             diff: DiffState::default(),
             pending_diff: None,
+            pending_diff_jump: None,
             parsed_diff_cache: HashMap::new(),
             parsed_diff_order: VecDeque::new(),
             file_tree: FileTree::new().build(std::iter::empty::<(&str, FileMeta)>()),
@@ -573,6 +605,7 @@ impl Default for AppState {
             active_pr_remote_status: RemoteReviewStatus::None,
             active_pr_has_remote_session: false,
             active_pr_remote_review_error: None,
+            active_pr_remote_review: None,
 
             active_follow_ups: Vec::new(),
             follow_up_target: FollowUpTarget::RemoteSession,
@@ -923,6 +956,8 @@ impl AppState {
             .cloned();
         self.pr_error = None;
         self.pending_diff = None;
+        self.pending_diff_jump = None;
+        self.review_menu_open = false;
         self.inline_composer = None;
         self.review_finding_edit = None;
         self.review_generation_error = None;
@@ -1168,22 +1203,32 @@ impl AppState {
 
         let settings = self.settings.clone();
         let selected_instruction_id = self.selected_instruction_id.clone();
-        self.push_toast(
-            Tone::Info,
-            format!("Starting AI review with {}", settings.code_agent.label()),
-            Some(format!("Analyzing {}#{}", details.repo, details.pull_request_number)),
-            tx,
-        );
+        let prior_cloud_review = self.cloud_review_for_active_pr().cloned();
+        let (toast_title, toast_desc) = match &prior_cloud_review {
+            Some(_) => (
+                format!("Starting local review with {}", settings.code_agent.label()),
+                format!(
+                    "Reviewing {}#{} with Cloud pre-review context",
+                    details.repo, details.pull_request_number
+                ),
+            ),
+            None => (
+                format!("Starting AI review with {}", settings.code_agent.label()),
+                format!("Analyzing {}#{}", details.repo, details.pull_request_number),
+            ),
+        };
+        self.push_toast(Tone::Info, toast_title, Some(toast_desc), tx);
 
         self.spawn_bg(move |bg_tx, waker| {
             let progress_tx = bg_tx.clone();
             let progress_waker = waker.clone();
             let progress_key = key.clone();
 
-            let result = generate_review_streaming_cancellable(
+            let result = generate_review_streaming_with_prior(
                 &details,
                 &settings,
                 selected_instruction_id.as_deref(),
+                prior_cloud_review.as_ref(),
                 Some(&cancel_flag),
                 move |entry, raw| {
                     let _ = progress_tx.send(BackgroundMsg::ReviewProgress {
@@ -1336,7 +1381,10 @@ impl AppState {
             .as_ref()
             .map(|r| r.findings.clone())
             .unwrap_or_default();
-        let body_text = self.review_body_edit.text.trim().to_string();
+        let body_text = match event {
+            ReviewSubmitEvent::Approve => String::new(),
+            ReviewSubmitEvent::RequestChanges => self.review_body_edit.text.trim().to_string(),
+        };
         let key = details.pr_key();
         let head_sha = review_snapshot
             .as_ref()
@@ -1560,6 +1608,11 @@ impl AppState {
                         self.recompute_finding_indices();
                         self.rebuild_file_tree();
                         self.rebuild_diff_annotations();
+                        if self.pending_diff_jump.is_some()
+                            && self.active_tab == WorkspaceTab::Changes
+                        {
+                            tx.wake_after(std::time::Duration::from_millis(16));
+                        }
                         self.cache_stats = load_cache_stats();
                     } else {
                         self.pending_diff = Some((key, diff, diff_error));
@@ -1604,6 +1657,7 @@ impl AppState {
                     match result {
                         Ok(review) => {
                             self.review_generation_error = None;
+                            self.activity_drawer_open = false;
                             let findings_len = review.findings.len();
                             if is_current_pr {
                                 self.set_active_review(Some(review));
@@ -1927,6 +1981,13 @@ impl AppState {
         }
         self.request_pr_images(&details.body);
 
+        let same_pr = self
+            .active_pr
+            .as_ref()
+            .is_some_and(|prev| prev.pr_key() == details.pr_key());
+        if !same_pr {
+            self.pending_diff_jump = None;
+        }
         let reuse_existing_diff = self.active_pr.as_ref().is_some_and(|prev| {
             prev.pr_key() == details.pr_key()
                 && prev.head_sha == details.head_sha
@@ -1963,11 +2024,7 @@ impl AppState {
     }
 
     pub fn set_active_review(&mut self, review: Option<GeneratedReview>) {
-        if let Some(r) = &review {
-            self.review_body_edit = TextEdit::new(r.publishable_body.clone());
-        } else {
-            self.review_body_edit = TextEdit::new("");
-        }
+        self.review_body_edit = TextEdit::new("");
         self.review_finding_edit = None;
         self.active_review = review;
         self.recompute_finding_indices();
@@ -2137,9 +2194,24 @@ impl AppState {
         }
     }
 
+    pub fn active_instruction_content(&self) -> String {
+        let picked = self
+            .selected_instruction_id
+            .as_deref()
+            .and_then(|id| self.settings.custom_instructions.iter().find(|i| i.id == id))
+            .or_else(|| self.settings.custom_instructions.first());
+        picked
+            .map(|i| i.content.trim().to_string())
+            .unwrap_or_default()
+    }
+
     pub fn select_instruction(&mut self, id: String) {
+        let changed = self.selected_instruction_id.as_deref() != Some(id.as_str());
         if self.settings.custom_instructions.iter().any(|i| i.id == id) {
             self.selected_instruction_id = Some(id);
+            if changed {
+                self.sync_remote_preferences();
+            }
         }
         self.instruction_select_open = false;
     }
@@ -2568,6 +2640,48 @@ impl AppState {
         });
     }
 
+    fn apply_diff_jump(&mut self, jump: &PendingDiffJump, tx: &mut Tx) -> bool {
+        let Some(file_idx) = find_file_index(self.diff.files(), &jump.path) else {
+            return false;
+        };
+        let was_collapsed = self.diff.collapsed(file_idx);
+        if was_collapsed {
+            self.diff.set_collapsed(file_idx, false);
+        }
+        let matched_path = self.diff.files()[file_idx].path().to_string();
+        self.file_tree.select(&matched_path);
+        self.active_visible_diff_path = Some(matched_path);
+        let resolved_line = jump
+            .target_line
+            .and_then(|line| resolve_diff_line(&self.diff.files()[file_idx], line));
+        match resolved_line {
+            Some(line_ref) => self.diff.scroll_to_line(file_idx, line_ref, tx),
+            None => self.diff.scroll_to_file(file_idx, tx),
+        }
+        was_collapsed
+    }
+
+    pub fn jump_to_file_in_diff(&mut self, path: &str, tx: &mut Tx) {
+        if find_file_index(self.diff.files(), path).is_none() && !self.diff_loading {
+            return;
+        }
+        let jump = PendingDiffJump {
+            path: path.to_string(),
+            target_line: None,
+        };
+        let switching_tab = self.active_tab != WorkspaceTab::Changes;
+        self.active_tab = WorkspaceTab::Changes;
+        if self.diff.files().is_empty() && self.diff_loading {
+            self.pending_diff_jump = Some(jump);
+            return;
+        }
+        let expanded = self.apply_diff_jump(&jump, tx);
+        if switching_tab || expanded {
+            self.pending_diff_jump = Some(jump);
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+    }
+
     pub fn jump_to_finding_in_diff(&mut self, finding_id: &str, tx: &mut Tx) {
         let Some(review) = &self.active_review else {
             return;
@@ -2575,16 +2689,67 @@ impl AppState {
         let Some(finding) = review.findings.iter().find(|f| f.id == finding_id) else {
             return;
         };
-        let files = self.diff.files();
-        let Some(file_idx) = find_file_index(files, &finding.file_path) else {
+        let path = finding.file_path.clone();
+        let target_line = finding.target_line();
+        if path.trim().is_empty() {
             return;
-        };
-        let target_line = finding.target_line().unwrap_or(1);
-        let line_ref =
-            resolve_diff_line(&files[file_idx], target_line).unwrap_or(LineRef::new(Side::New, 1));
-
+        }
+        if find_file_index(self.diff.files(), &path).is_none() && !self.diff_loading {
+            return;
+        }
+        let jump = PendingDiffJump { path, target_line };
+        let switching_tab = self.active_tab != WorkspaceTab::Changes;
         self.active_tab = WorkspaceTab::Changes;
-        self.diff.scroll_to_line(file_idx, line_ref, tx);
+        if self.diff.files().is_empty() && self.diff_loading {
+            self.pending_diff_jump = Some(jump);
+            return;
+        }
+        let expanded = self.apply_diff_jump(&jump, tx);
+        if switching_tab || expanded {
+            self.pending_diff_jump = Some(jump);
+            tx.wake_after(std::time::Duration::from_millis(16));
+        }
+    }
+
+    pub fn drain_pending_diff_jump(&mut self, tx: &mut Tx) -> bool {
+        if self.active_tab != WorkspaceTab::Changes {
+            self.pending_diff_jump = None;
+            return false;
+        }
+        if self.diff.files().is_empty() && self.diff_loading {
+            return false;
+        }
+        if let Some(jump) = self.pending_diff_jump.take() {
+            self.apply_diff_jump(&jump, tx);
+            return true;
+        }
+        false
+    }
+
+    pub fn current_panel_layout(&self) -> PanelLayoutState {
+        PanelLayoutState {
+            sidebar_width: (self.sidebar.width().round() as u32)
+                .clamp(SIDEBAR_MIN_WIDTH as u32, SIDEBAR_MAX_WIDTH as u32),
+            sidebar_open: self.sidebar.is_open(),
+            inspector_width: (self.inspector.width().round() as u32)
+                .clamp(INSPECTOR_MIN_WIDTH as u32, INSPECTOR_MAX_WIDTH as u32),
+            inspector_open: self.inspector.is_open(),
+        }
+    }
+
+    pub fn persist_panel_layout_if_changed(&mut self, tx: &mut Tx) {
+        if self.is_headless_scene {
+            return;
+        }
+        if self.sidebar.is_resizing() || self.inspector.is_resizing() {
+            // Ensure a final flush happens shortly after the user releases the drag handle.
+            tx.wake_after(std::time::Duration::from_millis(60));
+        }
+        let current = self.current_panel_layout();
+        if current != self.last_saved_panel_layout {
+            self.last_saved_panel_layout = current;
+            save_panel_layout_async(current);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2592,18 +2757,26 @@ impl AppState {
     // -----------------------------------------------------------------------
     pub fn load_demo_scene(&mut self, scene: &str) {
         self.is_headless_scene = true;
+        self.sidebar = PaneState::new(SIDEBAR_DEFAULT_WIDTH)
+            .range(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        self.inspector = PaneState::new(INSPECTOR_DEFAULT_WIDTH)
+            .range(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH);
+        self.last_saved_panel_layout = self.current_panel_layout();
+        self.instruction_editor_read_mode = false;
         self.auth_loading = false;
         self.inbox_loading = false;
         self.inbox_error = None;
         self.pr_loading = false;
         self.diff_loading = false;
         self.pending_diff = None;
+        self.pending_diff_jump = None;
         self.selected_pr_summary = None;
         self.pr_error = None;
         self.review_generation_error = None;
         self.review_cancel_flag = None;
         self.review_finding_edit = None;
         self.instruction_select_open = false;
+        self.review_menu_open = false;
         self.login_output.clear();
         self.sync_selected_instruction();
         self.auth = GitHubAuthState {
@@ -2981,6 +3154,24 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
                 self.inspector_tab = InspectorTab::Findings;
                 self.seed_demo_follow_ups();
             }
+            "review-clean" => {
+                if let Some(review) = &mut self.active_review {
+                    review.findings.clear();
+                    review.inline_comments.clear();
+                    review.verdict_recommendation = VerdictRecommendation::Approve;
+                    review.severity = ReviewSeverity::Info;
+                    review.summary = "Small, focused change. Permission checks and edge cases are covered by unit tests with no blocking issues.".into();
+                    review.publishable_body.clear();
+                }
+                self.active_follow_ups.clear();
+                self.active_pr_remote_review = self.active_review.clone();
+                self.review_body_edit = TextEdit::new("");
+                self.active_tab = WorkspaceTab::Review;
+                self.inspector_tab = InspectorTab::Files;
+                self.recompute_finding_indices();
+                self.rebuild_file_tree();
+                self.rebuild_diff_annotations();
+            }
             "modal" => {
                 if let Some(pr) = &mut self.active_pr {
                     pr.repo = "px-center/px-mobile-motorista".into();
@@ -3203,6 +3394,7 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
         self.active_pr_remote_status = RemoteReviewStatus::Ready;
         self.active_pr_has_remote_session = true;
         self.active_pr_remote_review_error = None;
+        self.active_pr_remote_review = self.active_review.clone();
     }
 
     /// A short follow-up thread mixing the remote Pi session and a local fork.
@@ -3450,10 +3642,23 @@ impl AppState {
         })
     }
 
+    pub fn cloud_review_for_active_pr(&self) -> Option<&GeneratedReview> {
+        let pr = self.active_pr.as_ref()?;
+        let cloud = self.active_pr_remote_review.as_ref()?;
+        if !cloud.reviewed_head_sha.is_empty()
+            && !pr.head_sha.is_empty()
+            && cloud.reviewed_head_sha != pr.head_sha
+        {
+            return None;
+        }
+        Some(cloud)
+    }
+
     fn reset_active_remote_state(&mut self) {
         self.active_pr_remote_status = RemoteReviewStatus::None;
         self.active_pr_has_remote_session = false;
         self.active_pr_remote_review_error = None;
+        self.active_pr_remote_review = None;
         self.active_follow_ups.clear();
         if let Some(flag) = self.follow_up_cancel_flag.take() {
             flag.store(true, Ordering::Relaxed);
@@ -3546,8 +3751,9 @@ impl AppState {
             return;
         };
         let lang = self.settings.review_language;
+        let instructions = self.active_instruction_content();
         self.spawn_bg(move |_tx, _waker| {
-            let _ = client.update_preferences(lang);
+            let _ = client.update_preferences(lang, &instructions);
         });
     }
 
@@ -3990,7 +4196,10 @@ impl AppState {
             item.review_error = None;
         }
         let generation = self.remote_sse_generation;
+        let lang = self.settings.review_language;
+        let instructions = self.active_instruction_content();
         self.spawn_bg(move |tx, waker| {
+            let _ = client.update_preferences(lang, &instructions);
             let result = client.trigger_rereview(&repo, number).map(|r| r.status);
             let _ = tx.send(BackgroundMsg::RemoteActionDone {
                 generation,
@@ -4220,6 +4429,7 @@ impl AppState {
             r.findings = reconcile_published_findings(&r.findings, &threads);
             r
         });
+        self.active_pr_remote_review = remote_review.clone();
         let local_review = if active_matches {
             self.active_review.clone()
         } else if !self.is_headless_scene && details_valid {
@@ -4361,6 +4571,9 @@ impl AppState {
                 if is_selected && let Some((repo, number)) = key.as_deref().and_then(split_pr_key) {
                     self.active_pr_remote_status = RemoteReviewStatus::Ready;
                     self.active_pr_remote_review_error = None;
+                    if self.review_generating_key.is_none() {
+                        self.activity_drawer_open = false;
+                    }
                     self.spawn_remote_pr_bundle(&repo, number);
                     self.push_toast(
                         Tone::Success,
@@ -4872,8 +5085,10 @@ mod tests {
         state.selected_instruction_id = Some("missing".into());
         state.sync_selected_instruction();
         assert_eq!(state.selected_instruction_id.as_deref(), Some("one"));
+        assert_eq!(state.active_instruction_content(), "Focus on tests");
         state.select_instruction("two".into());
         assert_eq!(state.selected_instruction_id.as_deref(), Some("two"));
+        assert_eq!(state.active_instruction_content(), "Focus on SQL");
     }
 
     #[test]

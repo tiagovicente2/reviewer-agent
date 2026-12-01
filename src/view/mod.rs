@@ -47,7 +47,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         Screen::Settings => settings::view(s, k, inset, &mut layer),
         Screen::Workspace => {
             let left = sidebar::view(s, k);
-            let toolbar = workspace::toolbar(s, k);
+            let toolbar = workspace::toolbar(s, k, &mut layer);
             let center = workspace::view(s, k, &mut layer);
             let right = inspector::view(s, k);
 

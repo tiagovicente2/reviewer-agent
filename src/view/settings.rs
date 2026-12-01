@@ -121,7 +121,7 @@ pub fn view(s: &AppState, k: &Kit, inset: f32, _layer: &mut Vec<El>) -> El {
                 ),
         );
 
-    let mut pane_cards = col().w_full().max_w(780.0).gap(16.0);
+    let mut pane_cards = col().w_full().max_w(980.0).gap(16.0);
     match s.settings_tab {
         SettingsTab::General => {
             pane_cards = pane_cards
@@ -1085,6 +1085,7 @@ fn advanced_instructions_card(s: &AppState, k: &Kit) -> El {
                                 if let Some(item) = s.settings.custom_instructions.get(idx) {
                                     s.instruction_name_edit = TextEdit::new(item.name.clone());
                                     s.instruction_body_edit = TextEdit::new(item.content.clone());
+                                    s.instruction_editor_read_mode = false;
                                     s.modal = ActiveModal::InstructionEditor { index: Some(idx) };
                                 }
                             })
@@ -1102,6 +1103,7 @@ fn advanced_instructions_card(s: &AppState, k: &Kit) -> El {
                                         s.settings.custom_instructions.remove(idx);
                                         s.sync_selected_instruction();
                                         save_app_settings_async(s.settings.clone());
+                                        s.sync_remote_preferences();
                                     }
                                 })
                                 .build(k)
@@ -1134,6 +1136,7 @@ fn advanced_instructions_card(s: &AppState, k: &Kit) -> El {
                             s.instruction_body_edit = TextEdit::new(
                                 "- Check for authorization bypasses and unvalidated inputs.\n- Verify error propagation and resource cleanup.",
                             );
+                            s.instruction_editor_read_mode = false;
                             s.modal = ActiveModal::InstructionEditor { index: None };
                         })
                         .build(k)
