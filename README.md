@@ -2,6 +2,8 @@
 
 Local-first native desktop app built with **[Rune](https://github.com/anomalyco/rune)** in Rust for generating, inspecting, and publishing AI-assisted GitHub pull request reviews.
 
+<img width="3200" height="1920" alt="image" src="https://github.com/user-attachments/assets/73acdbf0-594d-4e93-bd03-7d248c86b902" />
+
 ## What it does
 
 Reviewer Agent gives you a fast, keyboard-centric inbox for GitHub pull requests requesting your review. Inspect PR summaries and unified or split diffs, generate draft reviews with a local coding agent or remote pre-review server, edit suggested comments, and submit only what you explicitly approve.
