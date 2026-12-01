@@ -1,4 +1,4 @@
-use rune::{col, icon, row, text, El, Spring, TextEdit, Tx};
+use rune::{col, el, icon, row, text, Color, Cursor, El, Spring, TextEdit, Tx};
 use rune_kit::diff::{Annotation, DiffMode, DiffView, FoldRow, LineRange};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
@@ -295,7 +295,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         );
     }
 
-    root.child(diff_el.grow(1.0).min_h(0.0))
+    root.child(diff_el.grow(1.0).min_h(0.0).clip_rounded(0.0))
 }
 
 fn render_file_header_actions(k: &Kit, s: &AppState, file_idx: usize) -> El {
@@ -305,7 +305,21 @@ fn render_file_header_actions(k: &Kit, s: &AppState, file_idx: usize) -> El {
     let path = file.path().to_string();
     let finding_count = s.diff_file_finding_counts.get(file_idx).copied().unwrap_or(0);
 
-    let mut actions = row().gap(6.0).center_y();
+    let row_hover = Color {
+        a: 0.04,
+        ..k.c.text_base
+    };
+    let mut actions = row().h(42.0).gap(6.0).center_y().child(
+        el()
+            .key(format!("diff-header-row-toggle-{file_idx}"))
+            .pin(Some(-4000.0), Some(0.0), Some(-10.0), Some(0.0))
+            .cursor(Cursor::Pointer)
+            .hover(row_hover)
+            .on_press(move |s: &mut AppState| {
+                let cur = s.diff.collapsed(file_idx);
+                s.diff.set_collapsed(file_idx, !cur);
+            }),
+    );
     if finding_count > 0 {
         actions = actions.child(
             Badge::new(format!("{finding_count} AI finding(s)"))
