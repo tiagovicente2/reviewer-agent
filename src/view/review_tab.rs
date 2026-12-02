@@ -11,7 +11,8 @@ use crate::model::{
     ReviewSeverity, ReviewSubmitEvent, TranscriptKind, VerdictRecommendation,
 };
 use crate::policy::{
-    get_review_submission_policy, is_publishable_finding, ReviewSubmissionPolicyInput,
+    can_manually_publish_finding, get_review_submission_policy, is_publishable_finding,
+    ReviewSubmissionPolicyInput,
 };
 use crate::state::{find_file_index, ActiveModal, AppState, FindingFilter, WorkspaceTab};
 use crate::view::settings::{remote_review_pill, tone_pill};
@@ -1104,7 +1105,7 @@ fn render_review_finding_card(s: &AppState, finding: &ReviewFinding, k: &Kit) ->
     let (_, _, border_col) = severity_colors(k, finding.severity);
     let confidence_pct = (finding.confidence.clamp(0.0, 1.0) * 100.0).round() as u32;
     let is_publishing = s.publishing_finding_ids.contains(&finding.id);
-    let publishable = is_publishable_finding(finding);
+    let publishable = can_manually_publish_finding(finding);
 
     let f_id_jump = finding.id.clone();
     let f_id_pub = finding.id.clone();

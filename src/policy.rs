@@ -88,8 +88,10 @@ pub fn build_thread_comment_keys(threads: &[GitHubPullRequestReviewThread]) -> H
     keys
 }
 
-/// Returns whether a finding meets the threshold to be published as an inline GitHub PR comment.
-pub fn is_publishable_finding(finding: &ReviewFinding) -> bool {
+/// Returns whether a finding has valid file/line coordinates and non-empty body so
+/// the reviewer can manually edit or publish it as an inline GitHub PR comment
+/// regardless of severity/confidence.
+pub fn can_manually_publish_finding(finding: &ReviewFinding) -> bool {
     if finding.file_path.trim().is_empty() {
         return false;
     }
@@ -104,7 +106,13 @@ pub fn is_publishable_finding(finding: &ReviewFinding) -> bool {
     {
         return false;
     }
-    if finding.comment_body().trim().is_empty() {
+    !finding.comment_body().trim().is_empty()
+}
+
+/// Returns whether a finding meets the high-signal threshold to be counted as
+/// actionable / bundled automatically.
+pub fn is_publishable_finding(finding: &ReviewFinding) -> bool {
+    if !can_manually_publish_finding(finding) {
         return false;
     }
     let high_signal_severity = matches!(
@@ -241,11 +249,6 @@ fn shared_submission_blocker(input: &ReviewSubmissionPolicyInput<'_>) -> Option<
     if !detail.author.trim().is_empty() && username.eq_ignore_ascii_case(detail.author.trim()) {
         return Some("You cannot submit a formal review on your own pull request.".to_owned());
     }
-    if let Some(latest) = get_latest_review_by_author(&detail.reviews, username)
-        && matches!(latest.state.as_str(), "APPROVED" | "CHANGES_REQUESTED")
-    {
-        return Some("You already submitted a final review for this pull request.".to_owned());
-    }
     None
 }
 
@@ -293,7 +296,27 @@ pub fn get_review_submission_policy(
     let verdict_blocks_approve =
         matches!(input.verdict, Some(VerdictRecommendation::RequestChanges));
 
-    let (can_approve, approve_disabled_reason) = if has_critical_or_high {
+    let already_approved_without_rerequest = input
+        .current_username
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .zip(input.detail)
+        .is_some_and(|(username, detail)| {
+            let re_requested = detail
+                .review_requests
+                .iter()
+                .any(|r| r.kind == "user" && r.login.eq_ignore_ascii_case(username));
+            !re_requested
+                && get_latest_review_by_author(&detail.reviews, username)
+                    .is_some_and(|r| r.state == "APPROVED")
+        });
+
+    let (can_approve, approve_disabled_reason) = if already_approved_without_rerequest {
+        (
+            false,
+            Some("You already approved this pull request.".to_owned()),
+        )
+    } else if has_critical_or_high {
         (
             false,
             Some(

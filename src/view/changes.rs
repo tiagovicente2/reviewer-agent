@@ -2,12 +2,12 @@ use rune::{col, el, icon, row, text, Color, Cursor, El, Spring, TextEdit, Tx};
 use rune_kit::diff::{Annotation, DiffMode, DiffView, FoldRow, LineRange};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, TextArea,
+    Markdown, SegmentedControl, TextArea,
 };
 use rune_theme_opencode::icons;
 
 use crate::model::{GitHubPullRequestReviewThread, ReviewFinding, Tone};
-use crate::policy::is_publishable_finding;
+use crate::policy::can_manually_publish_finding;
 use crate::state::{AppState, InlineComposerTarget, WorkspaceTab};
 use crate::view::{mono_small, severity_colors, severity_pill, skeleton_bar};
 
@@ -455,7 +455,7 @@ fn render_finding_card(k: &Kit, s: &AppState, finding: &ReviewFinding) -> El {
     );
 
     let confidence_pct = (finding.confidence.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let publishable = is_publishable_finding(finding);
+    let publishable = can_manually_publish_finding(finding);
 
     let mut header = row()
         .w_full()
@@ -524,10 +524,10 @@ fn render_finding_card(k: &Kit, s: &AppState, finding: &ReviewFinding) -> El {
         .border(1.0, border_col)
         .child(header)
         .child(
-            text(finding.body.clone())
-                .font(k.ty.body)
-                .color(c.text_base)
-                .wrap(),
+            Markdown::new(&finding.body)
+                .selectable(true)
+                .scroll_wide(true)
+                .build(k),
         );
 
     if let Some(fix) = finding
