@@ -6,7 +6,9 @@ use rune_kit::{
 };
 use rune_theme_opencode::icons;
 
-use crate::model::{RemoteReviewStatus, ReviewSeverity, TranscriptEntry, TranscriptKind};
+use crate::model::{
+    RemoteReviewStatus, ReviewSeverity, ReviewSource, TranscriptEntry, TranscriptKind,
+};
 use crate::state::{AppState, WorkspaceTab};
 use crate::view::{changes, mono_small, overview, review_tab, severity_pill, verdict_pill};
 
@@ -20,7 +22,9 @@ pub fn toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
     let is_generating = s.review_generating_key.is_some();
     let remote_configured = s.is_remote_configured();
     let remote_busy = s.active_pr_remote_status.is_in_progress();
-    let has_review = s.active_review.is_some();
+    let has_cloud_review = s.has_cloud_review();
+    let has_local_review = s.has_local_review();
+    let default_source = s.default_review_source();
 
     let mut actions = row().gap(6.0).center_y();
 
@@ -78,14 +82,16 @@ pub fn toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
     }
 
     let review_control = if remote_configured {
-        let primary_label = if remote_busy {
-            "Cloud…"
-        } else if is_generating {
-            "Local…"
-        } else if has_review {
-            "Re-run Cloud"
+        let primary_label = if is_generating {
+            "Reviewing…"
+        } else if remote_busy {
+            "Pre-reviewing…"
+        } else if default_source == ReviewSource::Cloud {
+            "Re-run Pre-review"
+        } else if has_local_review {
+            "Re-run Review"
         } else {
-            "Run Cloud"
+            "Run Review"
         };
 
         let local_agent_model = match s
@@ -108,11 +114,15 @@ pub fn toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
         let primary_btn = Button::new(primary_label)
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
-            .icon(&icons::SERVER)
+            .icon(&icons::BRAIN)
             .disabled(s.active_pr.is_none() || remote_busy || is_generating)
-            .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
+            .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
                 s.review_menu_open = false;
-                s.trigger_remote_rereview(tx);
+                if default_source == ReviewSource::Cloud {
+                    s.trigger_remote_rereview(tx);
+                } else {
+                    s.start_generate_review(tx);
+                }
             })
             .build(k)
             .key("toolbar-run-review");
@@ -120,7 +130,7 @@ pub fn toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
         let menu_trigger = IconButton::new(k.glyph.chevron_down)
             .variant(IconButtonVariant::Submit)
             .control_size(ControlSize::Regular)
-            .help("Choose Cloud or Local review")
+            .help("Review options")
             .disabled(s.active_pr.is_none())
             .on_press(|s: &mut AppState| {
                 s.review_menu_open = !s.review_menu_open;
@@ -128,18 +138,18 @@ pub fn toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
             .build(k)
             .key("toolbar-review-menu-btn");
 
-        let local_item_label = if has_review {
-            "Re-run Locally"
+        let local_item_label = if has_local_review {
+            "Re-run Local Review"
         } else {
-            "Run Locally"
+            "Run Local Review"
         };
         let local_item_desc = match s.cloud_review_for_active_pr() {
             Some(cloud) if cloud.findings.is_empty() => {
-                format!("{local_desc} · with Cloud context")
+                format!("{local_desc} · uses pre-review context")
             }
             Some(cloud) => {
                 format!(
-                    "{local_desc} · considers {} cloud finding(s)",
+                    "{local_desc} · builds on {} pre-review finding(s)",
                     cloud.findings.len()
                 )
             }
@@ -153,20 +163,6 @@ pub fn toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
             .on_close(|s: &mut AppState| s.review_menu_open = false)
             .trigger(menu_trigger)
             .item(
-                MenuItem::new(if has_review {
-                    "Re-run in Cloud"
-                } else {
-                    "Run in Cloud"
-                })
-                .icon(&icons::SERVER)
-                .description("Remote pre-review server")
-                .disabled(remote_busy || is_generating)
-                .on_select_tx(|s: &mut AppState, tx: &mut Tx| {
-                    s.review_menu_open = false;
-                    s.trigger_remote_rereview(tx);
-                }),
-            )
-            .item(
                 MenuItem::new(local_item_label)
                     .icon(&icons::TERMINAL)
                     .description(local_item_desc)
@@ -175,6 +171,20 @@ pub fn toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
                         s.review_menu_open = false;
                         s.start_generate_review(tx);
                     }),
+            )
+            .item(
+                MenuItem::new(if has_cloud_review {
+                    "Re-run Pre-review"
+                } else {
+                    "Run Pre-review"
+                })
+                .icon(&icons::SERVER)
+                .description("Cloud triage server")
+                .disabled(remote_busy || is_generating)
+                .on_select_tx(|s: &mut AppState, tx: &mut Tx| {
+                    s.review_menu_open = false;
+                    s.trigger_remote_rereview(tx);
+                }),
             )
             .build(k, layer);
 
@@ -185,16 +195,16 @@ pub fn toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Toolbar {
             .child(review_menu)
     } else {
         let local_label = if is_generating {
-            "Local…"
-        } else if has_review {
-            "Re-run Locally"
+            "Reviewing…"
+        } else if has_local_review {
+            "Re-run Review"
         } else {
-            "Run Local Review"
+            "Run Review"
         };
         Button::new(local_label)
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
-            .icon(&icons::TERMINAL)
+            .icon(&icons::BRAIN)
             .disabled(s.active_pr.is_none() || is_generating)
             .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
                 s.start_generate_review(tx);
@@ -588,8 +598,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                                         s.instruction_select_open = false;
                                     }
                                 })
-                                .build(k, layer)
-                                .key("instruction-select"),
+                                .build(k, layer),
                         );
                     }
                     let remote_reviewing =

@@ -3,8 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{
-    GitHubPullRequestDetails, GitHubPullRequestReview, GitHubPullRequestReviewThread,
-    ReviewFinding, ReviewFindingPublication, ReviewSeverity, VerdictRecommendation,
+    DiscardedFinding, GeneratedReview, GitHubPullRequestDetails, GitHubPullRequestReview,
+    GitHubPullRequestReviewThread, ReviewFinding, ReviewFindingPublication, ReviewSeverity,
+    VerdictRecommendation,
 };
 
 pub const MIN_INLINE_CONFIDENCE: f64 = 0.72;
@@ -334,6 +335,214 @@ pub fn get_review_submission_policy(
     }
 }
 
+fn normalized_match_path(path: &str) -> String {
+    path.trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn match_paths_equivalent(a: &str, b: &str) -> bool {
+    let ca = normalized_match_path(a);
+    let cb = normalized_match_path(b);
+    if ca.is_empty() || cb.is_empty() {
+        return false;
+    }
+    if ca == cb {
+        return true;
+    }
+    (ca.len() > cb.len() && ca.ends_with(&cb) && ca.as_bytes()[ca.len() - cb.len() - 1] == b'/')
+        || (cb.len() > ca.len()
+            && cb.ends_with(&ca)
+            && cb.as_bytes()[cb.len() - ca.len() - 1] == b'/')
+}
+
+fn normalize_match_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn significant_tokens(s: &str) -> HashSet<String> {
+    normalize_match_text(s)
+        .split_whitespace()
+        .filter(|w| w.chars().count() >= 3)
+        .map(str::to_string)
+        .collect()
+}
+
+fn token_overlap(a: &HashSet<String>, b: &HashSet<String>) -> (usize, f32) {
+    let denom = a.len().min(b.len());
+    if denom == 0 {
+        return (0, 0.0);
+    }
+    let common = a.intersection(b).count();
+    (common, common as f32 / denom as f32)
+}
+
+fn lines_nearby(
+    a_start: Option<u32>,
+    a_end: Option<u32>,
+    b_start: Option<u32>,
+    b_end: Option<u32>,
+    tolerance: u32,
+) -> bool {
+    let (Some(as_), Some(bs_)) = (a_start, b_start) else {
+        return true;
+    };
+    let ae = a_end.unwrap_or(as_).max(as_);
+    let be = b_end.unwrap_or(bs_).max(bs_);
+    if as_ <= be && bs_ <= ae {
+        return true;
+    }
+    let gap = if ae < bs_ { bs_ - ae } else { as_ - be };
+    gap <= tolerance
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    trimmed.chars().take(max_chars).collect()
+}
+
+pub fn discarded_from_finding(finding: &ReviewFinding, discarded_at: String) -> DiscardedFinding {
+    DiscardedFinding {
+        file_path: finding.file_path.trim().to_string(),
+        line_start: finding.line_start,
+        line_end: finding.line_end,
+        title: truncate_chars(&finding.title, 400),
+        body: truncate_chars(&finding.body, 1_000),
+        discarded_at,
+    }
+}
+
+pub fn finding_matches_discarded(finding: &ReviewFinding, discarded: &DiscardedFinding) -> bool {
+    if !match_paths_equivalent(&finding.file_path, &discarded.file_path) {
+        return false;
+    }
+
+    let f_title = normalize_match_text(&finding.title);
+    let d_title = normalize_match_text(&discarded.title);
+    if !f_title.is_empty() && f_title == d_title {
+        return true;
+    }
+
+    let f_title_tokens = significant_tokens(&finding.title);
+    let d_title_tokens = significant_tokens(&discarded.title);
+    let (title_common, title_ratio) = token_overlap(&f_title_tokens, &d_title_tokens);
+    if title_common >= 2 && title_ratio >= 0.65 {
+        return true;
+    }
+
+    if lines_nearby(
+        finding.line_start,
+        finding.line_end,
+        discarded.line_start,
+        discarded.line_end,
+        15,
+    ) {
+        let f_combined = significant_tokens(&format!("{} {}", finding.title, finding.body));
+        let d_combined = significant_tokens(&format!("{} {}", discarded.title, discarded.body));
+        let (comb_common, comb_ratio) = token_overlap(&f_combined, &d_combined);
+        if comb_common >= 3 && comb_ratio >= 0.45 {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn discarded_entries_match(a: &DiscardedFinding, b: &DiscardedFinding) -> bool {
+    if !match_paths_equivalent(&a.file_path, &b.file_path) {
+        return false;
+    }
+    let at = normalize_match_text(&a.title);
+    let bt = normalize_match_text(&b.title);
+    if !at.is_empty() && at == bt {
+        return true;
+    }
+    let (common, ratio) = token_overlap(&significant_tokens(&a.title), &significant_tokens(&b.title));
+    common >= 2
+        && ratio >= 0.75
+        && lines_nearby(a.line_start, a.line_end, b.line_start, b.line_end, 10)
+}
+
+pub fn merge_discarded_findings(
+    existing: &mut Vec<DiscardedFinding>,
+    incoming: Vec<DiscardedFinding>,
+) {
+    const MAX_DISCARDED_PER_PR: usize = 100;
+    for item in incoming {
+        if item.file_path.trim().is_empty() || item.title.trim().is_empty() {
+            continue;
+        }
+        if existing.iter().any(|e| discarded_entries_match(e, &item)) {
+            continue;
+        }
+        existing.push(item);
+    }
+    if existing.len() > MAX_DISCARDED_PER_PR {
+        let excess = existing.len() - MAX_DISCARDED_PER_PR;
+        existing.drain(..excess);
+    }
+}
+
+pub fn filter_discarded_findings(
+    review: &mut GeneratedReview,
+    discarded: &[DiscardedFinding],
+) -> usize {
+    if discarded.is_empty() {
+        return 0;
+    }
+    let mut removed_locs: Vec<(String, Option<u32>, Option<u32>)> = Vec::new();
+    let before = review.findings.len();
+    review.findings.retain(|f| {
+        if discarded.iter().any(|d| finding_matches_discarded(f, d)) {
+            removed_locs.push((f.file_path.clone(), f.line_start, f.line_end));
+            false
+        } else {
+            true
+        }
+    });
+    let removed = before.saturating_sub(review.findings.len());
+    if removed > 0 || !review.inline_comments.is_empty() {
+        review.inline_comments.retain(|c| {
+            let from_removed_finding = removed_locs.iter().any(|(path, ls, le)| {
+                match_paths_equivalent(&c.path, path)
+                    && lines_nearby(Some(c.line), Some(c.line), *ls, *le, 2)
+            });
+            if from_removed_finding {
+                return false;
+            }
+            !discarded.iter().any(|d| {
+                if !match_paths_equivalent(&c.path, &d.file_path)
+                    || !lines_nearby(Some(c.line), Some(c.line), d.line_start, d.line_end, 15)
+                {
+                    return false;
+                }
+                let c_tokens = significant_tokens(&c.body);
+                let d_tokens = significant_tokens(&format!("{} {}", d.title, d.body));
+                let (common, ratio) = token_overlap(&c_tokens, &d_tokens);
+                common >= 3 && ratio >= 0.45
+            })
+        });
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,5 +661,70 @@ mod tests {
         });
         assert!(!stale.can_approve);
         assert!(!stale.can_request_changes);
+    }
+
+    #[test]
+    fn filter_discarded_findings_suppresses_exact_and_shifted_rephrased_matches() {
+        let mut f_exact = sample_finding(
+            "f1",
+            "src/service.rs",
+            42,
+            "Unwrapping the preview payload panics when the backend omits composition.",
+        );
+        f_exact.title = "Possible unwrap panic on missing composition".into();
+
+        let mut f_shifted = sample_finding(
+            "f2",
+            "./src/service.rs",
+            50,
+            "Calling unwrap on the preview payload can panic if composition is missing.",
+        );
+        f_shifted.title = "Missing composition causes unwrap panic".into();
+
+        let mut f_distinct = sample_finding(
+            "f3",
+            "src/service.rs",
+            120,
+            "Transaction is never committed when early returning.",
+        );
+        f_distinct.title = "Uncommitted database transaction".into();
+
+        let mut f_other_file = sample_finding(
+            "f4",
+            "src/other.rs",
+            42,
+            "Unwrapping the preview payload panics when the backend omits composition.",
+        );
+        f_other_file.title = "Possible unwrap panic on missing composition".into();
+
+        let mut review = GeneratedReview {
+            summary: "Summary".into(),
+            publishable_body: String::new(),
+            verdict_recommendation: VerdictRecommendation::RequestChanges,
+            severity: ReviewSeverity::High,
+            findings: vec![f_exact, f_shifted, f_distinct, f_other_file],
+            inline_comments: vec![],
+            raw_output: String::new(),
+            model_label: "Pi".into(),
+            generated_at: "2026-12-01T16:00:00Z".into(),
+            reviewed_head_sha: "abc1234".into(),
+            diff_was_truncated: false,
+            context_mode: None,
+            source: None,
+        };
+
+        let discarded = vec![DiscardedFinding {
+            file_path: "src/service.rs".into(),
+            line_start: Some(42),
+            line_end: Some(44),
+            title: "Possible unwrap panic on missing composition".into(),
+            body: "Unwrapping the preview payload panics when the backend omits composition.".into(),
+            discarded_at: "2026-12-01T15:50:00Z".into(),
+        }];
+
+        let removed = filter_discarded_findings(&mut review, &discarded);
+        assert_eq!(removed, 2);
+        let remaining_ids: Vec<&str> = review.findings.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(remaining_ids, vec!["f3", "f4"]);
     }
 }

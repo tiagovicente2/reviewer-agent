@@ -11,7 +11,7 @@ use crate::model::{
     ReviewRequestType, SearchMode,
 };
 use crate::state::{ActiveModal, AppState, Screen};
-use crate::view::settings::{remote_connection_pill, remote_review_pill};
+use crate::view::settings::{remote_connection_pill, remote_review_pill, tone_pill};
 use crate::view::skeleton_bar;
 
 pub fn view(s: &AppState, k: &Kit) -> El {
@@ -320,21 +320,20 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     }
     header_block = header_block.child(filter_seg);
 
-    // 4. Footer status bar (Mode/Account + Settings + Error log)
+    // 4. Footer status bar (Account/Pre-review + Error log + Settings)
     let account_label = if s.settings.remote_enabled {
-        match s.settings.remote_github_login.as_deref() {
-            Some(login) => format!("Cloud · @{login}"),
-            None => "Cloud · Sign in".to_string(),
-        }
+        s.settings
+            .remote_github_login
+            .as_deref()
+            .or(s.auth.username.as_deref())
+            .map(|u| format!("@{u}"))
+            .unwrap_or_else(|| "Sign in".to_string())
     } else if s.auth_loading {
-        "Local · Checking...".to_string()
+        "Checking GitHub…".to_string()
     } else if s.auth.authenticated {
-        format!(
-            "Local · @{}",
-            s.auth.username.as_deref().unwrap_or("github")
-        )
+        format!("@{}", s.auth.username.as_deref().unwrap_or("github"))
     } else {
-        "Local · Sign in".to_string()
+        "Sign in".to_string()
     };
 
     let status_icon_color = if s.settings.remote_enabled {
@@ -397,41 +396,62 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                 .build(k)
         });
 
-    let footer_bar = col()
+    let mut footer_bar = col()
         .key("sidebar-footer")
         .w_full()
         .gap(4.0)
         .pt(8.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak)
-        .child(mode_footer_row)
-        .child(
+        .child(mode_footer_row);
+
+    if !s.error_log.is_empty() {
+        let count = s.error_log.len();
+        let pill_label = if count == 1 {
+            "1 error".to_string()
+        } else {
+            format!("{count} errors")
+        };
+        footer_bar = footer_bar.child(
             row()
+                .key("open-error-log")
+                .role("button")
+                .label(format!("Open error log ({pill_label})"))
                 .w_full()
-                .gap(4.0)
+                .px(6.0)
+                .py(4.0)
+                .radius(k.radius.sm)
+                .hover(c.hover)
                 .center_y()
                 .justify_between()
+                .gap(6.0)
+                .on_press(|s: &mut AppState| s.modal = ActiveModal::ErrorLog)
                 .child(
-                    SidebarRow::new("Settings")
-                        .icon(&icons::SLIDERS)
-                        .detail("⌘,")
-                        .height(30.0)
-                        .on_select(|s: &mut AppState, _| s.screen = Screen::Settings)
-                        .build(k)
-                        .key("open-settings"),
+                    row()
+                        .gap(6.0)
+                        .min_w(0.0)
+                        .shrink()
+                        .center_y()
+                        .child(icon(&icons::WARNING, 12.0).color(c.danger.fg))
+                        .child(
+                            text("Error Log")
+                                .font(k.ty.small_medium)
+                                .color(c.danger.fg)
+                                .truncate(),
+                        ),
                 )
-                .children(if !s.error_log.is_empty() {
-                    Some(
-                        Button::new(format!("{} Errors", s.error_log.len()))
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(|s: &mut AppState| s.modal = ActiveModal::ErrorLog)
-                            .build(k)
-                            .key("open-error-log"),
-                    )
-                } else {
-                    None
-                }),
+                .child(tone_pill(k, pill_label, &c.danger)),
         );
+    }
+
+    footer_bar = footer_bar.child(
+        SidebarRow::new("Settings")
+            .icon(&icons::SLIDERS)
+            .detail("⌘,")
+            .height(30.0)
+            .on_select(|s: &mut AppState, _| s.screen = Screen::Settings)
+            .build(k)
+            .key("open-settings"),
+    );
 
     let mut sb = Sidebar::new()
         .label("Pull Request Inbox")

@@ -1075,6 +1075,7 @@ query PullRequestFullDetails($owner: String!, $name: String!, $number: Int!) {
             login
           }
           state
+          body
           submittedAt
         }
       }
@@ -1110,6 +1111,16 @@ query PullRequestFullDetails($owner: String!, $name: String!, $number: Int!) {
               url
             }
           }
+        }
+      }
+      comments(last: 100) {
+        nodes {
+          author {
+            login
+          }
+          body
+          createdAt
+          url
         }
       }
     }
@@ -1289,7 +1300,7 @@ fn get_pull_request_details_base(
             "--repo",
             repo,
             "--json",
-            "title,author,url,body,state,isDraft,headRefOid,headRefName,baseRefName,changedFiles,additions,deletions,files,number,reviewDecision,reviewRequests,reviews",
+            "title,author,url,body,state,isDraft,headRefOid,headRefName,baseRefName,changedFiles,additions,deletions,files,number,reviewDecision,reviewRequests,reviews,comments",
         ],
         None,
         GH_ENV,
@@ -1413,6 +1424,12 @@ fn parse_pull_request_details_value(
             if r_author.is_empty() || r_state.is_empty() {
                 continue;
             }
+            let r_body = r
+                .get("body")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
             let submitted_at = r
                 .get("submittedAt")
                 .and_then(|x| x.as_str())
@@ -1421,6 +1438,7 @@ fn parse_pull_request_details_value(
             reviews.push(GitHubPullRequestReview {
                 author: r_author,
                 state: r_state,
+                body: r_body,
                 submitted_at,
             });
         }
@@ -1475,6 +1493,46 @@ fn parse_pull_request_details_value(
         }
     }
 
+    let mut comments = Vec::new();
+    let comment_arr = v
+        .get("comments")
+        .and_then(|x| x.as_array().or_else(|| x.get("nodes").and_then(|n| n.as_array())));
+    if let Some(arr) = comment_arr {
+        for c in arr {
+            let c_body = c
+                .get("body")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            if c_body.is_empty() {
+                continue;
+            }
+            let c_author = c
+                .get("author")
+                .and_then(|a| a.get("login"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let created_at = c
+                .get("createdAt")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let c_url = c
+                .get("url")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            comments.push(GitHubThreadComment {
+                author: c_author,
+                body: c_body,
+                created_at,
+                url: c_url,
+            });
+        }
+    }
+
     let body = rewrite_github_asset_urls(&raw_body, repo, &head_ref_name);
 
     GitHubPullRequestDetails {
@@ -1500,6 +1558,7 @@ fn parse_pull_request_details_value(
         reviews,
         review_requests,
         review_threads: Vec::new(),
+        comments,
         files,
         diff: String::new(),
         diff_error: None,

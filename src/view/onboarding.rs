@@ -166,8 +166,8 @@ fn step_mode(k: &Kit, remote_mode: bool) -> El {
                 .gap(12.0)
                 .child(mode_card(
                     k,
-                    "Cloud",
-                    "Automatic PR pre-reviews synced across sessions.",
+                    "Cloud Pre-review + Local",
+                    "Auto-triage incoming PRs in the background, then run deep local reviews.",
                     &icons::SERVER,
                     Some("Recommended"),
                     remote_mode,
@@ -176,8 +176,8 @@ fn step_mode(k: &Kit, remote_mode: bool) -> El {
                 ))
                 .child(mode_card(
                     k,
-                    "Local",
-                    "Run reviews on this machine with your coding agent.",
+                    "Local Only",
+                    "Run reviews directly on this machine with your coding agent.",
                     &icons::MONITOR,
                     None,
                     !remote_mode,

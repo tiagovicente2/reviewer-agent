@@ -192,9 +192,9 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
 
         let mut action_row = row().gap(8.0).flex_wrap().center_y().child(
             Button::new(if is_generating {
-                "Streaming Review..."
+                "Reviewing…"
             } else {
-                "Run AI Review Now"
+                "Run Review"
             })
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
@@ -210,11 +210,11 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         if s.is_remote_configured() {
             action_row = action_row.child(
                 Button::new(if remote_busy {
-                    "Pre-reviewing on Server..."
+                    "Pre-reviewing…"
                 } else {
-                    "Pre-review on Server"
+                    "Run Pre-review"
                 })
-                .variant(ButtonVariant::Neutral)
+                .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Regular)
                 .icon(&icons::SERVER)
                 .disabled(remote_busy)
@@ -291,6 +291,11 @@ pub fn view(s: &AppState, k: &Kit, _layer: &mut Vec<El>) -> El {
         .center_y()
         .flex_wrap()
         .child(verdict_pill(k, review.verdict_recommendation));
+    if s.is_active_review_pre_review() {
+        left_pills = left_pills.child(
+            tone_pill(k, "Pre-review", &c.info).key("review-prereview-badge"),
+        );
+    }
     if matches!(
         review.severity,
         ReviewSeverity::Critical | ReviewSeverity::High | ReviewSeverity::Medium
@@ -671,10 +676,8 @@ fn render_followup_thread(s: &AppState, k: &Kit) -> El {
 
     for (idx, msg) in s.active_follow_ups.iter().enumerate() {
         let is_user = msg.role == FollowUpRole::User;
-        let origin_pill = match msg.origin {
-            FollowUpOrigin::Remote => tone_pill(k, "Cloud", &c.info),
-            FollowUpOrigin::Local => tone_pill(k, "Local", &c.success),
-        };
+        let origin_pill = (msg.origin == FollowUpOrigin::Remote)
+            .then(|| tone_pill(k, "Pre-review", &c.info));
         thread = thread.child(
             col()
                 .key(format!("followup-msg-{idx}-{}", msg.id))
@@ -703,7 +706,7 @@ fn render_followup_thread(s: &AppState, k: &Kit) -> El {
                                             c.text_accent
                                         }),
                                 )
-                                .child(origin_pill),
+                                .children(origin_pill),
                         )
                         .children((!msg.created_at.trim().is_empty()).then(|| {
                             text(msg.created_at.clone())
@@ -764,16 +767,7 @@ fn render_followup_thread(s: &AppState, k: &Kit) -> El {
 fn render_followup_composer(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let remote_configured = s.is_remote_configured();
-    let effective_target = if remote_configured {
-        s.follow_up_target
-    } else {
-        FollowUpTarget::LocalFork
-    };
-
-    let placeholder = match effective_target {
-        FollowUpTarget::RemoteSession => "Ask AI a follow-up about this PR…",
-        FollowUpTarget::LocalFork => "Ask AI using local repository files…",
-    };
+    let effective_target = s.effective_follow_up_target();
 
     let can_send = !s.follow_up_edit.text.trim().is_empty()
         && match effective_target {
@@ -789,16 +783,14 @@ fn render_followup_composer(s: &AppState, k: &Kit) -> El {
 
     let input = TextInput::new(&s.follow_up_edit)
         .label("Ask AI follow-up")
-        .placeholder(placeholder)
+        .placeholder("Ask AI a follow-up about this PR…")
         .leading_icon(&icons::SPEECH_BUBBLE)
         .width(None)
         .on_edit(|s: &mut AppState| &mut s.follow_up_edit)
         .on_submit(|s: &mut AppState, tx: &mut Tx| {
-            if !s.is_remote_configured() {
-                s.follow_up_target = FollowUpTarget::LocalFork;
-            }
+            let target = s.effective_follow_up_target();
             let can = !s.follow_up_edit.text.trim().is_empty()
-                && match s.follow_up_target {
+                && match target {
                     FollowUpTarget::RemoteSession => s.is_remote_configured(),
                     FollowUpTarget::LocalFork => !s.follow_up_sending,
                 };
@@ -822,26 +814,6 @@ fn render_followup_composer(s: &AppState, k: &Kit) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_weak)
         .child(input);
 
-    if remote_configured {
-        let target_idx = match s.follow_up_target {
-            FollowUpTarget::RemoteSession => Some(0),
-            FollowUpTarget::LocalFork => Some(1),
-        };
-        bar = bar.child(
-            SegmentedControl::new(&["Cloud", "Local"], target_idx)
-                .label("Follow-up target")
-                .fit()
-                .on_pick(|s: &mut AppState, idx, _| {
-                    s.follow_up_target = match idx {
-                        1 => FollowUpTarget::LocalFork,
-                        _ => FollowUpTarget::RemoteSession,
-                    };
-                })
-                .build(k)
-                .key("followup-target-segmented"),
-        );
-    }
-
     if s.follow_up_sending {
         bar = bar.child(
             Button::new("Cancel")
@@ -859,9 +831,6 @@ fn render_followup_composer(s: &AppState, k: &Kit) -> El {
             .control_size(ControlSize::Small)
             .disabled(!can_send)
             .on_press_tx(|s: &mut AppState, tx: &mut Tx| {
-                if !s.is_remote_configured() {
-                    s.follow_up_target = FollowUpTarget::LocalFork;
-                }
                 s.send_follow_up(tx);
             })
             .build(k)

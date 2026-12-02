@@ -405,6 +405,7 @@ mod tests {
             reviewed_head_sha: "9f81d0e44c21a8b".into(),
             diff_was_truncated: false,
             context_mode: None,
+            source: None,
         }));
         state.active_tab = WorkspaceTab::Review;
 
@@ -581,5 +582,83 @@ mod tests {
         rt.frame(0.216);
         assert!(rt.find("modal-inst-body").is_some());
         assert!(rt.state.instruction_body_edit.text.contains("Regra 60"));
+    }
+
+    #[test]
+    fn instruction_select_anchors_to_trigger_and_error_log_stays_in_sidebar() {
+        use crate::model::{CustomInstruction, ErrorLogEntry};
+
+        let mut state = AppState::default();
+        state.load_demo_scene("review");
+        state.settings.custom_instructions = vec![
+            CustomInstruction {
+                id: "px-casual".into(),
+                name: "PX Casual (Conventional Comments)".into(),
+                content: "Keep comments casual.".into(),
+            },
+            CustomInstruction {
+                id: "default".into(),
+                name: "Default".into(),
+                content: String::new(),
+            },
+        ];
+        state.sync_selected_instruction();
+        state.error_log = vec![
+            ErrorLogEntry {
+                id: 1,
+                context: "Review".into(),
+                message: "Model not found".into(),
+                timestamp: "2026-12-01T15:00:00Z".into(),
+            },
+            ErrorLogEntry {
+                id: 2,
+                context: "Review".into(),
+                message: "Timed out".into(),
+                timestamp: "2026-12-01T15:01:00Z".into(),
+            },
+        ];
+
+        let mut rt = Runtime::new(state, view::view, (1340.0, 840.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+
+        let trigger = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("instruction-select-trigger"))
+            .expect("instruction-select-trigger key must be preserved for popup anchoring");
+        let error_row = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("open-error-log"))
+            .expect("open-error-log row should be mounted inside sidebar footer");
+        assert!(
+            error_row.rect[0] + error_row.rect[2] <= rt.state.sidebar.width() + 2.0,
+            "Error Log row must stay inside sidebar bounds (right={} > sidebar={})",
+            error_row.rect[0] + error_row.rect[2],
+            rt.state.sidebar.width()
+        );
+
+        rt.update(|s, _| s.instruction_select_open = true);
+        rt.frame(0.1);
+        rt.frame(0.116);
+
+        let popup = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("instruction-select-content"))
+            .expect("instruction-select-content popup should mount when open");
+        assert!(
+            popup.rect[0] >= trigger.rect[0] - 16.0,
+            "instruction popup should anchor near trigger x={}, got x={}",
+            trigger.rect[0],
+            popup.rect[0]
+        );
+        assert!(
+            popup.rect[1] >= trigger.rect[1],
+            "instruction popup should open below trigger y={}, got y={}",
+            trigger.rect[1],
+            popup.rect[1]
+        );
     }
 }

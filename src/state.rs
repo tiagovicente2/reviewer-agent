@@ -12,7 +12,7 @@ use rune_kit::toast_stack::{ToastEffect, ToastEvent, ToastStack};
 use rune_kit::{FileNode, FileTree, TreeModel};
 
 use crate::agent::{
-    cached_models_if_fresh, default_model_for_agent, generate_review_streaming_with_prior,
+    cached_models_if_fresh, default_model_for_agent, generate_review_streaming_with_context,
     list_agent_availability, list_available_models, list_available_models_preview,
     run_local_followup_with_fork_cancellable, LocalFollowUpEvent,
 };
@@ -23,12 +23,13 @@ use crate::github::{
     search_pull_requests, start_github_login_streaming, submit_review, SubmitReviewOutcome,
 };
 use crate::model::{
-    AgentAvailability, AppSettings, CacheStats, ChangedFile, CodeAgent,
+    AgentAvailability, AppSettings, CacheStats, ChangedFile, CodeAgent, DiscardedFinding,
     ErrorLogEntry, GeneratedReview, GitHubAuthState, GitHubPullRequestDetails,
     GitHubPullRequestReview, GitHubPullRequestReviewRequest, GitHubPullRequestReviewThread,
     GitHubPullRequestSummary, GitHubThreadComment, InboxFilter, ModelListResult, ModelOption,
     ReviewContextMode, ReviewFinding, ReviewFindingPublication, ReviewRequestType, ReviewSeverity,
-    ReviewSubmitEvent, SearchMode, Tone, TranscriptEntry, TranscriptKind, VerdictRecommendation,
+    ReviewSource, ReviewSubmitEvent, SearchMode, Tone, TranscriptEntry, TranscriptKind,
+    VerdictRecommendation,
 };
 use crate::model::{
     FollowUpMessage, FollowUpMode, FollowUpOrigin, FollowUpRole, FollowUpTarget,
@@ -36,16 +37,19 @@ use crate::model::{
     RemoteOAuthPollStatus, RemotePrBundle, RemoteReviewStatus, RemoteServerEvent,
     RemoteTokenLoginResponse,
 };
-use crate::policy::reconcile_published_findings;
+use crate::policy::{
+    discarded_from_finding, filter_discarded_findings, merge_discarded_findings,
+    reconcile_published_findings,
+};
 use crate::remote::{
     normalize_base_url, RemoteClient, RemoteError, RemoteStreamStatus, DEFAULT_REMOTE_SERVER_URL,
 };
 use crate::storage::{
     clear_all_caches, export_review_to_file, load_app_settings, load_cache_stats,
     load_panel_layout, now_iso_timestamp, save_app_settings, save_app_settings_async,
-    save_panel_layout_async, PanelLayoutState, PullRequestCache, ReviewStore,
-    INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH, SIDEBAR_DEFAULT_WIDTH,
-    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
+    save_panel_layout_async, DiscardedFindingsStore, PanelLayoutState, PullRequestCache,
+    ReviewStore, INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH,
+    SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -438,10 +442,11 @@ pub struct AppState {
     pub active_pr_has_remote_session: bool,
     pub active_pr_remote_review_error: Option<String>,
     pub active_pr_remote_review: Option<GeneratedReview>,
+    pub active_pr_discarded_findings: Vec<DiscardedFinding>,
+    pub local_reviewed_pr_keys: HashSet<String>,
 
     // Follow-up conversation (remote session or local fork)
     pub active_follow_ups: Vec<FollowUpMessage>,
-    pub follow_up_target: FollowUpTarget,
     pub follow_up_edit: TextEdit,
     pub follow_up_sending: bool,
     pub follow_up_streaming_id: Option<String>,
@@ -606,9 +611,10 @@ impl Default for AppState {
             active_pr_has_remote_session: false,
             active_pr_remote_review_error: None,
             active_pr_remote_review: None,
+            active_pr_discarded_findings: Vec::new(),
+            local_reviewed_pr_keys: HashSet::new(),
 
             active_follow_ups: Vec::new(),
-            follow_up_target: FollowUpTarget::RemoteSession,
             follow_up_edit: TextEdit::new(""),
             follow_up_sending: false,
             follow_up_streaming_id: None,
@@ -1203,12 +1209,23 @@ impl AppState {
 
         let settings = self.settings.clone();
         let selected_instruction_id = self.selected_instruction_id.clone();
-        let prior_cloud_review = self.cloud_review_for_active_pr().cloned();
-        let (toast_title, toast_desc) = match &prior_cloud_review {
-            Some(_) => (
+        let prior_review = self
+            .cloud_review_for_active_pr()
+            .cloned()
+            .or_else(|| self.active_review.clone());
+        let discarded_findings = self.active_pr_discarded_findings.clone();
+        let (toast_title, toast_desc) = match &prior_review {
+            Some(prior) if prior.source != Some(ReviewSource::Local) => (
                 format!("Starting local review with {}", settings.code_agent.label()),
                 format!(
-                    "Reviewing {}#{} with Cloud pre-review context",
+                    "Reviewing {}#{} with pre-review context",
+                    details.repo, details.pull_request_number
+                ),
+            ),
+            Some(_) => (
+                format!("Re-running review with {}", settings.code_agent.label()),
+                format!(
+                    "Re-checking {}#{} with previous review context",
                     details.repo, details.pull_request_number
                 ),
             ),
@@ -1224,11 +1241,12 @@ impl AppState {
             let progress_waker = waker.clone();
             let progress_key = key.clone();
 
-            let result = generate_review_streaming_with_prior(
+            let result = generate_review_streaming_with_context(
                 &details,
                 &settings,
                 selected_instruction_id.as_deref(),
-                prior_cloud_review.as_ref(),
+                prior_review.as_ref(),
+                &discarded_findings,
                 Some(&cancel_flag),
                 move |entry, raw| {
                     let _ = progress_tx.send(BackgroundMsg::ReviewProgress {
@@ -1655,7 +1673,15 @@ impl AppState {
                         .map(|p| p.pr_key() == key)
                         .unwrap_or_else(|| self.selected_pr_key.as_deref() == Some(&key));
                     match result {
-                        Ok(review) => {
+                        Ok(mut review) => {
+                            review.source = Some(ReviewSource::Local);
+                            self.local_reviewed_pr_keys.insert(normalized_pr_key(&key));
+                            if is_current_pr {
+                                filter_discarded_findings(
+                                    &mut review,
+                                    &self.active_pr_discarded_findings,
+                                );
+                            }
                             self.review_generation_error = None;
                             self.activity_drawer_open = false;
                             let findings_len = review.findings.len();
@@ -1969,7 +1995,7 @@ impl AppState {
     pub fn apply_loaded_pr(
         &mut self,
         mut details: GitHubPullRequestDetails,
-        saved_review: Option<GeneratedReview>,
+        mut saved_review: Option<GeneratedReview>,
     ) {
         if (details.author == "unknown" || details.author.trim().is_empty())
             && let Some(summary) = &self.selected_pr_summary
@@ -1987,6 +2013,15 @@ impl AppState {
             .is_some_and(|prev| prev.pr_key() == details.pr_key());
         if !same_pr {
             self.pending_diff_jump = None;
+            self.active_pr_discarded_findings.clear();
+        }
+        if !self.is_headless_scene {
+            let stored = DiscardedFindingsStore::default()
+                .get_for_pr(&details.repo, details.pull_request_number);
+            merge_discarded_findings(&mut self.active_pr_discarded_findings, stored);
+        }
+        if let Some(ref mut rev) = saved_review {
+            filter_discarded_findings(rev, &self.active_pr_discarded_findings);
         }
         let reuse_existing_diff = self.active_pr.as_ref().is_some_and(|prev| {
             prev.pr_key() == details.pr_key()
@@ -2026,6 +2061,14 @@ impl AppState {
     pub fn set_active_review(&mut self, review: Option<GeneratedReview>) {
         self.review_body_edit = TextEdit::new("");
         self.review_finding_edit = None;
+        if review
+            .as_ref()
+            .is_some_and(|r| r.source == Some(ReviewSource::Local))
+            && let Some(pr) = &self.active_pr
+        {
+            self.local_reviewed_pr_keys
+                .insert(normalized_pr_key(&pr.pr_key()));
+        }
         self.active_review = review;
         self.recompute_finding_indices();
         self.rebuild_file_tree();
@@ -2121,10 +2164,17 @@ impl AppState {
         let Some(review) = &mut self.active_review else {
             return false;
         };
-        let before = review.findings.len();
-        review.findings.retain(|f| f.id != finding_id);
-        if review.findings.len() == before {
+        let Some(pos) = review.findings.iter().position(|f| f.id == finding_id) else {
             return false;
+        };
+        let removed = review.findings.remove(pos);
+        let discarded = discarded_from_finding(&removed, now_iso_timestamp());
+        merge_discarded_findings(
+            &mut self.active_pr_discarded_findings,
+            vec![discarded.clone()],
+        );
+        if let Some(ref mut remote_rev) = self.active_pr_remote_review {
+            filter_discarded_findings(remote_rev, std::slice::from_ref(&discarded));
         }
         if matches!(
             &self.inline_composer,
@@ -2138,8 +2188,24 @@ impl AppState {
         ) {
             self.review_finding_edit = None;
         }
-        if let Some(key) = self.active_pr.as_ref().map(|pr| pr.pr_key()) {
+        if let Some((repo, number, key)) = self
+            .active_pr
+            .as_ref()
+            .map(|pr| (pr.repo.clone(), pr.pull_request_number, pr.pr_key()))
+        {
             self.save_active_review_for_key(&key);
+            if !self.is_headless_scene {
+                let _ = DiscardedFindingsStore::default().add_for_pr(
+                    &repo,
+                    number,
+                    discarded.clone(),
+                );
+                if let Some(client) = self.remote_client() {
+                    self.spawn_bg(move |_, _| {
+                        let _ = client.record_discarded_finding(&repo, number, &discarded);
+                    });
+                }
+            }
         }
         self.recompute_finding_indices();
         self.rebuild_file_tree();
@@ -2777,6 +2843,8 @@ impl AppState {
         self.review_finding_edit = None;
         self.instruction_select_open = false;
         self.review_menu_open = false;
+        self.local_reviewed_pr_keys.clear();
+        self.active_pr_discarded_findings.clear();
         self.login_output.clear();
         self.sync_selected_instruction();
         self.auth = GitHubAuthState {
@@ -2973,6 +3041,7 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
             reviews: vec![GitHubPullRequestReview {
                 author: "thdxr".into(),
                 state: "COMMENTED".into(),
+                body: String::new(),
                 submitted_at: Some("2026-03-01T14:20:00Z".into()),
             }],
             review_requests: vec![
@@ -2998,6 +3067,7 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
                     url: Some("https://github.com/anomalyco/rune/pull/142#discussion_r1".into()),
                 }],
             }],
+            comments: Vec::new(),
             files: vec![
                 ChangedFile {
                     path: "crates/rune-kit/src/diff/state.rs".into(),
@@ -3075,6 +3145,7 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
             reviewed_head_sha: "9f81d0e44c21a8b".into(),
             diff_was_truncated: false,
             context_mode: Some(ReviewContextMode::LocalWorktree),
+            source: Some(ReviewSource::Cloud),
         };
 
         self.review_transcript = vec![
@@ -3399,7 +3470,6 @@ Adds **side-by-side Split Diff** mode alongside Unified diff and attaches inline
 
     /// A short follow-up thread mixing the remote Pi session and a local fork.
     fn seed_demo_follow_ups(&mut self) {
-        self.follow_up_target = FollowUpTarget::LocalFork;
         self.active_follow_ups = vec![
             FollowUpMessage {
                 id: "fu-1".into(),
@@ -3513,8 +3583,14 @@ pub fn merge_remote_review(
     match (local, remote) {
         (local, None) => (local, false),
         (None, Some(remote)) => (Some(remote), true),
-        (Some(local), Some(mut remote)) => {
+        (Some(mut local), Some(mut remote)) => {
             if local.generated_at >= remote.generated_at {
+                if local.source.is_none()
+                    && local.generated_at == remote.generated_at
+                    && local.reviewed_head_sha == remote.reviewed_head_sha
+                {
+                    local.source = Some(ReviewSource::Cloud);
+                }
                 return (Some(local), false);
             }
             for finding in &mut remote.findings {
@@ -3652,6 +3728,92 @@ impl AppState {
             return None;
         }
         Some(cloud)
+    }
+
+    fn active_pr_normalized_key(&self) -> Option<String> {
+        self.active_pr
+            .as_ref()
+            .map(|p| normalized_pr_key(&p.pr_key()))
+            .or_else(|| self.selected_pr_key.as_deref().map(normalized_pr_key))
+    }
+
+    pub fn has_cloud_review(&self) -> bool {
+        self.active_pr_remote_review.is_some()
+            || matches!(
+                self.active_pr_remote_status,
+                RemoteReviewStatus::Ready | RemoteReviewStatus::Stale
+            )
+            || self
+                .active_review
+                .as_ref()
+                .is_some_and(|r| r.source == Some(ReviewSource::Cloud))
+    }
+
+    /// True when the review currently displayed on screen came from the cloud
+    /// pre-reviewer (triage) rather than a deep local review.
+    pub fn is_active_review_pre_review(&self) -> bool {
+        let Some(active) = &self.active_review else {
+            return false;
+        };
+        match active.source {
+            Some(ReviewSource::Cloud) => true,
+            Some(ReviewSource::Local) => false,
+            None => {
+                if let Some(cloud) = &self.active_pr_remote_review {
+                    active.generated_at == cloud.generated_at
+                        && active.reviewed_head_sha == cloud.reviewed_head_sha
+                        && active.model_label == cloud.model_label
+                } else {
+                    self.is_remote_configured()
+                        && matches!(
+                            self.active_pr_remote_status,
+                            RemoteReviewStatus::Ready | RemoteReviewStatus::Stale
+                        )
+                }
+            }
+        }
+    }
+
+    pub fn has_local_review(&self) -> bool {
+        if self.active_review.is_some() && !self.is_active_review_pre_review() {
+            return true;
+        }
+        self.active_pr_normalized_key()
+            .as_deref()
+            .is_some_and(|k| self.local_reviewed_pr_keys.contains(k))
+    }
+
+    /// Default target for the primary toolbar Review button:
+    /// - Neither ran or only Cloud pre-review ran -> Local (`Run Review`)
+    /// - Cloud + Local and last review is Local -> Local (`Re-run Review`)
+    /// - Cloud + Local and user explicitly re-ran Cloud last -> Cloud (`Re-run Pre-review`)
+    pub fn default_review_source(&self) -> ReviewSource {
+        if !self.is_remote_configured() {
+            return ReviewSource::Local;
+        }
+        if self.has_local_review() && self.is_active_review_pre_review() {
+            ReviewSource::Cloud
+        } else {
+            ReviewSource::Local
+        }
+    }
+
+    /// Automatic Ask AI follow-up target (no manual Cloud/Local switch needed):
+    /// uses a local Pi fork (with worktree + forked remote session when present)
+    /// whenever local Pi is ready, falling back to the remote session otherwise.
+    pub fn effective_follow_up_target(&self) -> FollowUpTarget {
+        if !self.is_remote_configured() {
+            return FollowUpTarget::LocalFork;
+        }
+        let local_pi_ready = self
+            .agents
+            .iter()
+            .any(|a| a.id == CodeAgent::Pi && a.ready);
+        if local_pi_ready {
+            FollowUpTarget::LocalFork
+        } else {
+            FollowUpTarget::RemoteSession
+        }
     }
 
     fn reset_active_remote_state(&mut self) {
@@ -4259,7 +4421,7 @@ impl AppState {
             return;
         };
 
-        match self.follow_up_target {
+        match self.effective_follow_up_target() {
             FollowUpTarget::RemoteSession => {
                 let Some(client) = self.remote_client() else {
                     self.push_toast(
@@ -4421,12 +4583,29 @@ impl AppState {
             .is_some_and(|p| pr_key_eq(Some(&p.pr_key()), Some(&key)));
         let details_valid = bundle.details.repo.eq_ignore_ascii_case(repo)
             && bundle.details.pull_request_number == number;
+        let mut effective_discarded = if !self.is_headless_scene {
+            let store = DiscardedFindingsStore::default();
+            if !bundle.discarded_findings.is_empty() {
+                let _ = store.merge_for_pr(repo, number, bundle.discarded_findings.clone());
+            }
+            store.get_for_pr(repo, number)
+        } else if active_matches {
+            self.active_pr_discarded_findings.clone()
+        } else {
+            Vec::new()
+        };
+        merge_discarded_findings(&mut effective_discarded, bundle.discarded_findings);
+        if active_matches {
+            self.active_pr_discarded_findings = effective_discarded.clone();
+        }
         let threads = match &self.active_pr {
             Some(p) if active_matches => p.review_threads.clone(),
             _ => bundle.details.review_threads.clone(),
         };
         let remote_review = bundle.review.map(|mut r| {
+            r.source = Some(ReviewSource::Cloud);
             r.findings = reconcile_published_findings(&r.findings, &threads);
+            filter_discarded_findings(&mut r, &effective_discarded);
             r
         });
         self.active_pr_remote_review = remote_review.clone();
@@ -4437,7 +4616,10 @@ impl AppState {
         } else {
             None
         };
-        let (chosen, adopted) = merge_remote_review(local_review, remote_review);
+        let (mut chosen, adopted) = merge_remote_review(local_review, remote_review);
+        if let Some(ref mut rev) = chosen {
+            filter_discarded_findings(rev, &effective_discarded);
+        }
 
         if adopted
             && !self.is_headless_scene
@@ -4897,11 +5079,14 @@ impl AppState {
 
 pub fn load_saved_review_for_pr(details: &GitHubPullRequestDetails) -> Option<GeneratedReview> {
     let store = ReviewStore::default();
+    let discarded =
+        DiscardedFindingsStore::default().get_for_pr(&details.repo, details.pull_request_number);
     store
         .get_saved_review(&details.repo, details.pull_request_number, &details.head_sha)
         .or_else(|| store.get_latest_review_for_pr(&details.repo, details.pull_request_number))
         .map(|mut r| {
             r.findings = reconcile_published_findings(&r.findings, &details.review_threads);
+            filter_discarded_findings(&mut r, &discarded);
             r
         })
 }
@@ -5015,6 +5200,7 @@ mod tests {
             reviews: vec![],
             review_requests: vec![],
             review_threads: vec![],
+            comments: vec![],
             files: vec![],
             diff: String::new(),
             diff_error: None,
@@ -5032,6 +5218,7 @@ mod tests {
             reviewed_head_sha: "abc".into(),
             diff_was_truncated: false,
             context_mode: None,
+            source: None,
         }));
         state.review_finding_edit = Some(("f1".into(), TextEdit::new("Edited comment")));
         assert!(state
@@ -5143,6 +5330,7 @@ mod tests {
             reviewed_head_sha: "abc123".into(),
             diff_was_truncated: false,
             context_mode: None,
+            source: None,
         }
     }
 
@@ -5435,6 +5623,7 @@ mod tests {
                 created_at: "2026-11-24T12:10:00Z".into(),
             }],
             has_session: true,
+            discarded_findings: vec![],
         };
         let _ = state.bg_tx.send(BackgroundMsg::RemotePrBundleLoaded {
             generation: state.remote_sse_generation,
@@ -5604,5 +5793,142 @@ mod tests {
         state.trigger_toast_press(middle_id, review_action, &mut tx);
         assert_eq!(state.active_tab, WorkspaceTab::Review);
         assert_eq!(state.toast_stack.entries().len(), 1);
+    }
+
+    #[test]
+    fn review_source_distinguishes_cloud_and_local_runs() {
+        // 1. Neither Cloud nor Local has run -> defaults to Local ("Run Review")
+        let mut state = AppState {
+            selected_pr_key: Some("org/repo#42".into()),
+            ..Default::default()
+        };
+        state.settings.remote_enabled = true;
+        state.settings.remote_session_token = Some("tok".into());
+        assert!(!state.has_cloud_review());
+        assert!(!state.has_local_review());
+        assert!(!state.is_active_review_pre_review());
+        assert_eq!(state.default_review_source(), ReviewSource::Local);
+
+        // 2. Cloud-only pre-review (Local has not run) -> defaults to Local ("Run Review")
+        let mut cloud_review = make_review("2026-12-01T10:00:00Z", vec![]);
+        cloud_review.source = Some(ReviewSource::Cloud);
+        state.active_pr_remote_status = RemoteReviewStatus::Ready;
+        state.active_pr_remote_review = Some(cloud_review.clone());
+        state.set_active_review(Some(cloud_review.clone()));
+        assert!(state.has_cloud_review());
+        assert!(!state.has_local_review());
+        assert!(state.is_active_review_pre_review());
+        assert_eq!(state.default_review_source(), ReviewSource::Local);
+
+        // 3. Legacy cached Cloud review (`source: None` matching remote) + tie backfill
+        let legacy_cached = make_review("2026-12-01T10:00:00Z", vec![]);
+        state.set_active_review(Some(legacy_cached.clone()));
+        assert!(state.has_cloud_review());
+        assert!(!state.has_local_review());
+        assert!(state.is_active_review_pre_review());
+        assert_eq!(state.default_review_source(), ReviewSource::Local);
+        let (merged, adopted) = merge_remote_review(Some(legacy_cached), Some(cloud_review.clone()));
+        assert!(!adopted);
+        assert_eq!(merged.unwrap().source, Some(ReviewSource::Cloud));
+
+        // 4. Local-only review (Cloud has not run) -> defaults to Local ("Re-run Review")
+        let mut local_review = make_review("2026-12-01T11:00:00Z", vec![]);
+        local_review.source = Some(ReviewSource::Local);
+        state.active_pr_remote_status = RemoteReviewStatus::None;
+        state.active_pr_remote_review = None;
+        state.local_reviewed_pr_keys.insert(normalized_pr_key("org/repo#42"));
+        state.set_active_review(Some(local_review.clone()));
+        assert!(!state.has_cloud_review());
+        assert!(state.has_local_review());
+        assert!(!state.is_active_review_pre_review());
+        assert_eq!(state.default_review_source(), ReviewSource::Local);
+
+        // 5. Both Cloud and Local, last is Local -> defaults to Local ("Re-run Review")
+        state.active_pr_remote_status = RemoteReviewStatus::Ready;
+        state.active_pr_remote_review = Some(cloud_review.clone());
+        state.set_active_review(Some(local_review));
+        assert!(state.has_cloud_review());
+        assert!(state.has_local_review());
+        assert!(!state.is_active_review_pre_review());
+        assert_eq!(state.default_review_source(), ReviewSource::Local);
+
+        // 6. Cloud + Local, then user explicitly re-ran Cloud last -> defaults to Cloud ("Re-run Pre-review")
+        let mut newer_cloud = make_review("2026-12-01T12:00:00Z", vec![]);
+        newer_cloud.source = Some(ReviewSource::Cloud);
+        state.active_pr_remote_review = Some(newer_cloud.clone());
+        state.set_active_review(Some(newer_cloud));
+        assert!(state.has_cloud_review());
+        assert!(state.has_local_review());
+        assert!(state.is_active_review_pre_review());
+        assert_eq!(state.default_review_source(), ReviewSource::Cloud);
+    }
+
+    #[test]
+    fn discarded_finding_stays_out_after_remote_bundle_rerun() {
+        let mut state = AppState {
+            is_headless_scene: true,
+            selected_pr_key: Some("o/r#7".into()),
+            active_pr: Some(GitHubPullRequestDetails {
+                repo: "o/r".into(),
+                pull_request_number: 7,
+                title: "Queue fix".into(),
+                author: "octocat".into(),
+                head_sha: "sha1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut f_keep = make_finding("f-keep", "Real race condition in queue worker.");
+        f_keep.title = "Race condition in worker".into();
+        f_keep.file_path = "src/queue.rs".into();
+        f_keep.line_start = Some(20);
+        f_keep.line_end = Some(22);
+
+        let mut f_discard = make_finding("f-discard", "Avoid cloning string here.");
+        f_discard.title = "Unnecessary string clone".into();
+        f_discard.file_path = "src/queue.rs".into();
+        f_discard.line_start = Some(50);
+        f_discard.line_end = Some(51);
+
+        let initial = make_review("2026-12-01T10:00:00Z", vec![f_keep.clone(), f_discard.clone()]);
+        state.set_active_review(Some(initial));
+        assert!(state.discard_finding_by_id("f-discard"));
+        assert_eq!(state.active_pr_discarded_findings.len(), 1);
+        assert_eq!(state.active_review.as_ref().unwrap().findings.len(), 1);
+
+        // Simulate a newer auto-rerun bundle from Cloud on commit sha2 that re-emits the discarded finding
+        let mut re_emitted = f_discard;
+        re_emitted.id = "f-discard-v2".into();
+        re_emitted.line_start = Some(54);
+        re_emitted.line_end = Some(55);
+        let bundle = RemotePrBundle {
+            details: GitHubPullRequestDetails {
+                repo: "o/r".into(),
+                pull_request_number: 7,
+                title: "Queue fix".into(),
+                author: "octocat".into(),
+                head_sha: "sha2".into(),
+                ..Default::default()
+            },
+            review_status: RemoteReviewStatus::Ready,
+            last_reviewed_sha: Some("sha2".into()),
+            review_error: None,
+            review: Some(make_review("2026-12-01T11:00:00Z", vec![f_keep, re_emitted])),
+            transcript: vec![],
+            follow_ups: vec![],
+            has_session: true,
+            discarded_findings: vec![],
+        };
+        state.apply_remote_bundle("o/r", 7, bundle);
+
+        let active_ids: Vec<&str> = state
+            .active_review
+            .as_ref()
+            .unwrap()
+            .findings
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect();
+        assert_eq!(active_ids, vec!["f-keep"]);
     }
 }

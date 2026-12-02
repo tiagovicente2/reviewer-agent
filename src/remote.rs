@@ -19,10 +19,10 @@ use ureq::http::Response;
 use ureq::{Agent, Body};
 
 use crate::model::{
-    FollowUpMessage, FollowUpMode, RemoteFollowUpResponse, RemoteHealthResponse, RemoteInboxItem,
-    RemoteInboxResponse, RemoteMeResponse, RemoteOAuthInitResponse, RemoteOAuthPollResponse,
-    RemotePrBundle, RemoteReviewStatus, RemoteServerEvent, RemoteStatusResponse,
-    RemoteTokenLoginResponse, RemoteTranscriptEntry, ReviewLanguage,
+    DiscardedFinding, FollowUpMessage, FollowUpMode, RemoteFollowUpResponse, RemoteHealthResponse,
+    RemoteInboxItem, RemoteInboxResponse, RemoteMeResponse, RemoteOAuthInitResponse,
+    RemoteOAuthPollResponse, RemotePrBundle, RemoteReviewStatus, RemoteServerEvent,
+    RemoteStatusResponse, RemoteTokenLoginResponse, RemoteTranscriptEntry, ReviewLanguage,
 };
 use crate::storage::{cache_dir, write_atomic_private};
 
@@ -424,6 +424,19 @@ impl RemoteClient {
     /// `GET /api/v1/prs/{owner}/{repo}/{number}`
     pub fn fetch_pr_bundle(&self, repo: &str, number: u64) -> RemoteResult<RemotePrBundle> {
         self.get_json(&pr_path(repo, number)?, true)
+    }
+
+    /// `POST /api/v1/prs/{owner}/{repo}/{number}/discarded-findings`
+    pub fn record_discarded_finding(
+        &self,
+        repo: &str,
+        number: u64,
+        discarded: &DiscardedFinding,
+    ) -> RemoteResult<Value> {
+        let path = format!("{}/discarded-findings", pr_path(repo, number)?);
+        let payload = serde_json::to_value(discarded)
+            .map_err(|e| RemoteError::Decode(format!("Invalid discarded finding payload: {e}")))?;
+        self.post_json(&path, Some(payload), true)
     }
 
     /// `GET /api/v1/prs/{owner}/{repo}/{number}/session`, written atomically to

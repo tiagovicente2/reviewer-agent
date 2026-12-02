@@ -12,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{
-    AppSettings, CacheStats, CodeAgent, ColorMode, CustomInstruction, GeneratedReview,
-    GitHubPullRequestDetails, ReviewLanguage,
+    AppSettings, CacheStats, CodeAgent, ColorMode, CustomInstruction, DiscardedFinding,
+    GeneratedReview, GitHubPullRequestDetails, ReviewLanguage,
 };
-use crate::policy::{is_publishable_finding, sanitize_review_text};
+use crate::policy::{is_publishable_finding, merge_discarded_findings, sanitize_review_text};
 use crate::process::{home_dir, run_command};
 
 const MAX_CACHED_DETAILS: usize = 300;
@@ -1093,6 +1093,113 @@ impl ReviewStore {
     pub fn count(&self) -> usize {
         self.with_map(|map| map.len())
     }
+}
+
+const MAX_DISCARDED_PRS: usize = 200;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredDiscardedRecord {
+    pub items: Vec<DiscardedFinding>,
+    pub updated_at: String,
+}
+
+static DISCARDED_STORE_MEM: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, StoredDiscardedRecord>>>> =
+    OnceLock::new();
+
+fn discarded_store_mem() -> &'static Mutex<HashMap<PathBuf, HashMap<String, StoredDiscardedRecord>>> {
+    DISCARDED_STORE_MEM.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub struct DiscardedFindingsStore {
+    path: PathBuf,
+}
+
+impl Default for DiscardedFindingsStore {
+    fn default() -> Self {
+        Self::new(config_dir().join("discarded-findings.json"))
+    }
+}
+
+impl DiscardedFindingsStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    fn pr_key(repo: &str, number: u64) -> String {
+        format!("{}#{}", repo.trim().to_ascii_lowercase(), number)
+    }
+
+    fn with_map<R>(&self, f: impl FnOnce(&HashMap<String, StoredDiscardedRecord>) -> R) -> R {
+        let mut guard = discarded_store_mem()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map = guard.entry(self.path.clone()).or_insert_with(|| {
+            let Ok(raw) = fs::read_to_string(&self.path) else {
+                return HashMap::new();
+            };
+            serde_json::from_str::<HashMap<String, StoredDiscardedRecord>>(&raw).unwrap_or_default()
+        });
+        f(map)
+    }
+
+    fn mutate_and_save(
+        &self,
+        f: impl FnOnce(&mut HashMap<String, StoredDiscardedRecord>),
+    ) -> Result<(), String> {
+        let snapshot = {
+            let mut guard = discarded_store_mem()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let map = guard.entry(self.path.clone()).or_insert_with(|| {
+                let Ok(raw) = fs::read_to_string(&self.path) else {
+                    return HashMap::new();
+                };
+                serde_json::from_str::<HashMap<String, StoredDiscardedRecord>>(&raw)
+                    .unwrap_or_default()
+            });
+            f(map);
+            prune_map_by_updated_at(map, MAX_DISCARDED_PRS, |e| &e.updated_at);
+            map.clone()
+        };
+        let json = serde_json::to_string(&snapshot)
+            .map_err(|e| format!("Failed to serialize discarded findings store: {e}"))?;
+        write_atomic(&self.path, &format!("{json}\n"))
+    }
+
+    pub fn get_for_pr(&self, repo: &str, number: u64) -> Vec<DiscardedFinding> {
+        let key = Self::pr_key(repo, number);
+        self.with_map(|map| map.get(&key).map(|r| r.items.clone()).unwrap_or_default())
+    }
+
+    pub fn add_for_pr(
+        &self,
+        repo: &str,
+        number: u64,
+        item: DiscardedFinding,
+    ) -> Result<(), String> {
+        self.merge_for_pr(repo, number, vec![item])
+    }
+
+    pub fn merge_for_pr(
+        &self,
+        repo: &str,
+        number: u64,
+        items: Vec<DiscardedFinding>,
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let key = Self::pr_key(repo, number);
+        self.mutate_and_save(|map| {
+            let rec = map.entry(key).or_default();
+            merge_discarded_findings(&mut rec.items, items);
+            rec.updated_at = now_iso_timestamp();
+        })
+    }
+}
+
+impl ReviewStore {
 
     fn migrate_legacy_sqlite_if_needed(&self) {
         if self.path.is_file() {
@@ -1434,6 +1541,7 @@ mod tests {
             reviewed_head_sha: "abcdef1234567890".into(),
             diff_was_truncated: false,
             context_mode: None,
+            source: None,
         };
 
         let file_name = get_review_export_file_name(&details);
@@ -1599,6 +1707,40 @@ mod tests {
                 inspector_open: true,
             }
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discarded_findings_store_round_trips_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "reviewer-agent-discarded-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("discarded-findings.json");
+        let store = DiscardedFindingsStore::new(path);
+        let item = DiscardedFinding {
+            file_path: "src/app.rs".into(),
+            line_start: Some(12),
+            line_end: Some(14),
+            title: "Avoid extra clone".into(),
+            body: "Can borrow instead of cloning.".into(),
+            discarded_at: "2026-12-01T16:00:00Z".into(),
+        };
+        store.add_for_pr("Org/Repo", 42, item.clone()).unwrap();
+        // Duplicate with different case/prefix should not create a second entry.
+        let dup = DiscardedFinding {
+            file_path: "./src/app.rs".into(),
+            ..item.clone()
+        };
+        store.add_for_pr("org/repo", 42, dup).unwrap();
+
+        let loaded = store.get_for_pr("org/repo", 42);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].title, "Avoid extra clone");
 
         let _ = fs::remove_dir_all(&dir);
     }

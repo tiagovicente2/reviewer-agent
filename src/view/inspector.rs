@@ -607,6 +607,7 @@ mod tests {
         GitHubPullRequestReview {
             author: author.into(),
             state: state.into(),
+            body: String::new(),
             submitted_at: Some(ts.into()),
         }
     }

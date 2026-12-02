@@ -6,6 +6,7 @@ use rune_theme_opencode::icons;
 
 use crate::model::ReviewSeverity;
 use crate::state::{AppState, WorkspaceTab};
+use crate::view::settings::tone_pill;
 use crate::view::{mono_small, scroll_y, severity_pill, skeleton_bar, verdict_pill};
 
 pub fn loading_view(k: &Kit) -> El {
@@ -119,6 +120,10 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                     .color(c.text_base),
             )
             .child(verdict_pill(k, review.verdict_recommendation));
+        if s.is_active_review_pre_review() {
+            header_left = header_left
+                .child(tone_pill(k, "Pre-review", &c.info).key("overview-prereview-badge"));
+        }
         if review.severity != ReviewSeverity::Info {
             header_left = header_left.child(severity_pill(k, review.severity));
         }

@@ -1235,28 +1235,120 @@ fn remote_card(s: &AppState, k: &Kit) -> El {
     let enabled = s.settings.remote_enabled;
     let configured = s.is_remote_configured();
 
-    let mode_seg = SegmentedControl::new(&["Cloud", "Local"], Some(if enabled { 0 } else { 1 }))
-        .label("Reviewer mode")
-        .fit()
-        .on_pick(|s: &mut AppState, idx, _| {
-            s.set_remote_enabled(idx == 0);
-        })
-        .build(k)
-        .key("settings-mode-segmented");
+    let gh_status = if s.auth.authenticated {
+        format!(
+            "Signed in as @{}",
+            s.auth.username.as_deref().unwrap_or("user")
+        )
+    } else if !s.auth.cli_installed {
+        "GitHub CLI (gh) not found".to_string()
+    } else {
+        "Sign in with GitHub CLI required".to_string()
+    };
 
-    let mode_row = row()
+    let gh_status_row = row()
+        .key("settings-local-status-row")
         .w_full()
+        .padding(10.0)
+        .radius(k.radius.sm)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .flex_wrap()
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(
+            row()
+                .gap(8.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .child(icon(&icons::GITHUB, 16.0).color(c.icon_base))
+                .child(
+                    text(gh_status)
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    Button::new("Re-check")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            s.auth_loading = true;
+                            s.spawn_bg(|tx, waker| {
+                                let auth = check_auth_status_uncached();
+                                let _ = tx.send(BackgroundMsg::AuthChecked(auth));
+                                if let Some(w) = waker {
+                                    w();
+                                }
+                            });
+                        })
+                        .build(k)
+                        .key("settings-recheck-gh"),
+                )
+                .children((!s.auth.authenticated).then(|| {
+                    Button::new("Sign in with GitHub")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| s.trigger_github_login())
+                        .build(k)
+                        .key("settings-gh-login")
+                })),
+        );
+
+    let prereview_toggle_row = row()
+        .w_full()
+        .padding(10.0)
+        .radius(k.radius.sm)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
         .center_y()
         .justify_between()
         .gap(12.0)
         .child(
-            text("Reviewer Mode")
-                .font(k.ty.ui_medium)
-                .color(c.text_base),
+            col()
+                .gap(2.0)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .child(
+                    text("Cloud Pre-Review (Triage)")
+                        .font(k.ty.ui_medium)
+                        .color(c.text_base),
+                )
+                .child(
+                    text("Automatically pre-review incoming PRs on your server to feed deep local reviews.")
+                        .font(k.ty.small)
+                        .color(c.text_muted)
+                        .wrap(),
+                ),
         )
-        .child(mode_seg);
+        .child(
+            Switch::new(enabled)
+                .label("Enable cloud pre-reviews")
+                .hide_label()
+                .on_toggle(|s: &mut AppState| {
+                    s.set_remote_enabled(!s.settings.remote_enabled);
+                })
+                .build(k)
+                .key("settings-cloud-prereview-switch"),
+        );
 
-    let status_row = if enabled {
+    let mut body = col()
+        .w_full()
+        .gap(10.0)
+        .child(gh_status_row)
+        .child(prereview_toggle_row);
+
+    if enabled {
         let mut identity = row()
             .gap(8.0)
             .grow(1.0)
@@ -1330,7 +1422,7 @@ fn remote_card(s: &AppState, k: &Kit) -> El {
             );
         }
 
-        row()
+        let remote_status_row = row()
             .key("settings-remote-status-row")
             .w_full()
             .padding(10.0)
@@ -1342,92 +1434,19 @@ fn remote_card(s: &AppState, k: &Kit) -> El {
             .center_y()
             .justify_between()
             .child(identity)
-            .child(actions)
-    } else {
-        let gh_status = if s.auth.authenticated {
-            format!(
-                "Signed in as @{}",
-                s.auth.username.as_deref().unwrap_or("user")
-            )
-        } else if !s.auth.cli_installed {
-            "GitHub CLI (gh) not found".to_string()
-        } else {
-            "Sign in with GitHub CLI required".to_string()
-        };
+            .child(actions);
 
-        row()
-            .key("settings-local-status-row")
-            .w_full()
-            .padding(10.0)
-            .radius(k.radius.sm)
-            .fill(c.bg_base)
-            .border(1.0, c.border_weak)
-            .flex_wrap()
-            .gap(8.0)
-            .center_y()
-            .justify_between()
-            .child(
-                row()
-                    .gap(8.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .center_y()
-                    .child(icon(&icons::GITHUB, 16.0).color(c.icon_base))
-                    .child(
-                        text(gh_status)
-                            .font(k.ty.ui_medium)
-                            .color(c.text_base)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .wrap(),
-                    ),
-            )
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        Button::new("Re-check")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press(|s: &mut AppState| {
-                                s.auth_loading = true;
-                                s.spawn_bg(|tx, waker| {
-                                    let auth = check_auth_status_uncached();
-                                    let _ = tx.send(BackgroundMsg::AuthChecked(auth));
-                                    if let Some(w) = waker {
-                                        w();
-                                    }
-                                });
-                            })
-                            .build(k)
-                            .key("settings-recheck-gh"),
-                    )
-                    .children((!s.auth.authenticated).then(|| {
-                        Button::new("Sign in with GitHub")
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Small)
-                            .on_press(|s: &mut AppState| s.trigger_github_login())
-                            .build(k)
-                            .key("settings-gh-login")
-                    })),
-            )
-    };
-
-    let mut body = col()
-        .w_full()
-        .gap(10.0)
-        .child(mode_row)
-        .child(status_row);
-    if enabled && let Some(msg) = remote_auth_messages(s, k, "settings-remote") {
-        body = body.child(msg);
+        body = body.child(remote_status_row);
+        if let Some(msg) = remote_auth_messages(s, k, "settings-remote") {
+            body = body.child(msg);
+        }
     }
 
     section_card(
         k,
         "remote-server-card",
-        "Mode & Account",
-        "Choose automatic cloud pre-reviews or local-only mode.",
+        "Account & Cloud Pre-Review",
+        "GitHub account and optional background pre-review server for PR triage.",
         body,
     )
 }
