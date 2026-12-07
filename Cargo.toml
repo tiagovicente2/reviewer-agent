@@ -1,6 +1,6 @@
 [package]
 name = "reviewer-agent"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 license = "MIT"
 description = "Local-first native desktop app for generating and publishing AI-assisted GitHub pull request review drafts, built with Rune."

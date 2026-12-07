@@ -41,8 +41,55 @@ pub fn get_review_comment_key(path: &str, line: u32, body: &str) -> String {
     format!("{clean_path}:{line}:{normalized_body}")
 }
 
+/// Returns `true` if `fix` looks like drop-in replacement source code suitable for a GitHub
+/// ```` ```suggestion ```` block, rather than natural-language prose or Markdown commentary.
+pub fn is_valid_code_suggestion(fix: &str) -> bool {
+    let trimmed = fix.trim();
+    if trimmed.is_empty() || trimmed.contains("```") {
+        return false;
+    }
+
+    // Markdown prose frequently wraps identifiers in inline backticks (`foo`, `bar`) without
+    // template interpolation (`${...}`). Two or more such spans is a strong signal of prose.
+    if !trimmed.contains("${") {
+        let backtick_count = trimmed.bytes().filter(|&b| b == b'`').count();
+        if backtick_count >= 4 && backtick_count % 2 == 0 {
+            return false;
+        }
+    }
+
+    // Reject single-paragraph prose sentences that lack code punctuation.
+    let has_code_syntax = trimmed.contains(';')
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.contains("=>")
+        || trimmed.contains("::")
+        || trimmed.contains(":=")
+        || trimmed.contains(" = ")
+        || trimmed.contains("==")
+        || trimmed.contains("!=")
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains("</")
+        || trimmed.contains("/>")
+        || trimmed.starts_with("let ")
+        || trimmed.starts_with("const ")
+        || trimmed.starts_with("var ")
+        || trimmed.starts_with("return ")
+        || trimmed.starts_with("if ")
+        || trimmed.starts_with("for ")
+        || trimmed.starts_with("while ")
+        || trimmed.starts_with("match ")
+        || trimmed.starts_with("pub ")
+        || trimmed.starts_with("fn ")
+        || trimmed.starts_with("def ")
+        || trimmed.starts_with("import ")
+        || trimmed.starts_with("export ");
+    has_code_syntax || trimmed.split_whitespace().count() < 5
+}
+
 /// Formats the GitHub inline comment body for a finding, appending a GitHub `suggestion` block if
-/// `fix_suggestion` is present.
+/// `fix_suggestion` is present and looks like valid drop-in replacement code.
 pub fn format_finding_comment_body(finding: &ReviewFinding) -> String {
     let base = sanitize_review_text(finding.comment_body());
     if base.is_empty() {
@@ -52,7 +99,7 @@ pub fn format_finding_comment_body(finding: &ReviewFinding) -> String {
         .fix_suggestion
         .as_deref()
         .map(str::trim_end)
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| is_valid_code_suggestion(s))
         && !base.contains("```suggestion")
     {
         return format!("{base}\n\n```suggestion\n{fix}\n```");
@@ -749,5 +796,25 @@ mod tests {
         assert_eq!(removed, 2);
         let remaining_ids: Vec<&str> = review.findings.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(remaining_ids, vec!["f3", "f4"]);
+    }
+
+    #[test]
+    fn validates_code_suggestions_and_skips_prose_for_github() {
+        assert!(is_valid_code_suggestion("let line = idx + 1;"));
+        assert!(is_valid_code_suggestion(
+            "if (event.key === 'Escape' && !isPending) onClose();"
+        ));
+        assert!(is_valid_code_suggestion("const url = `/api/${id}`;"));
+
+        // Prose with inline markdown backticks (e.g. Portuguese/English explanations)
+        assert!(!is_valid_code_suggestion(
+            "Expor o `isPending` do `useRejectReceipt` para quem controla o modal: subir o hook para o `ModalRejectReceipt` ou passar um callback `onPendingChange`."
+        ));
+        // Plain prose sentence without code syntax
+        assert!(!is_valid_code_suggestion(
+            "Move the hook up to the parent component and guard close handlers."
+        ));
+        // Already fenced markdown
+        assert!(!is_valid_code_suggestion("```ts\nconst x = 1;\n```"));
     }
 }

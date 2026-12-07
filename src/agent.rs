@@ -474,7 +474,9 @@ pub fn build_system_prompt_for_review(
 {"type":"finding","finding":{"id":"f-1","severity":"critical|high|medium|low|info","title":"Short title","filePath":"path/to/file.rs","lineStart":42,"lineEnd":45,"codeSnippet":null,"body":"Detailed explanation of the issue and impact","suggestedCommentBody":"Concise GitHub inline comment","fixSuggestion":null,"confidence":0.92}}
 {"type":"inline_comment","comment":{"path":"path/to/file.rs","line":45,"side":"RIGHT","body":"Concise GitHub inline comment"}}
 {"type":"summary","summary":"Concise 1-2 sentence assessment of the PR","publishableBody":"Short top-level GitHub comment (empty string when approving)","verdictRecommendation":"approve|comment|request_changes","severity":"critical|high|medium|low|info"}
-{"type":"done"}"#.to_string(),
+{"type":"done"}
+
+For `fixSuggestion`: ONLY provide exact, verbatim drop-in replacement source code for lines `lineStart..=lineEnd` (preserving exact indentation, with NO prose, NO markdown fences, and NO inline backticks). It is posted directly as a GitHub ```suggestion``` diff block. Set `fixSuggestion` to `null` whenever the fix is conceptual, spans multiple files, or cannot be applied as a direct line-range replacement."#.to_string(),
     );
 
     if let Some(guidelines) = repo_guidelines

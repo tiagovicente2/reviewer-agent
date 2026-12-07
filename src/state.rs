@@ -1241,6 +1241,75 @@ impl AppState {
             let progress_waker = waker.clone();
             let progress_key = key.clone();
 
+            let mut details = details;
+            let _ = bg_tx.send(BackgroundMsg::ReviewProgress {
+                gen_id,
+                key: key.clone(),
+                entry: TranscriptEntry {
+                    kind: TranscriptKind::Status,
+                    text: "Checking GitHub for latest commits and comments...".into(),
+                },
+                raw_len: 0,
+            });
+            if let Some(w) = &waker {
+                w();
+            }
+
+            if let Ok(mut fresh) = get_pull_request_details_cancellable(
+                &details.repo,
+                details.pull_request_number,
+                Some(cancel_flag.as_ref()),
+            ) {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    let _ = bg_tx.send(BackgroundMsg::ReviewFinished {
+                        gen_id,
+                        key,
+                        result: Err("Review cancelled.".to_string()),
+                    });
+                    if let Some(w) = waker {
+                        w();
+                    }
+                    return;
+                }
+                let head_changed = fresh.head_sha != details.head_sha;
+                if head_changed || details.diff.is_empty() {
+                    let (diff, diff_error) = get_pull_request_diff_with_fallback_cancellable(
+                        &fresh.repo,
+                        fresh.pull_request_number,
+                        Some(cancel_flag.as_ref()),
+                    );
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        let _ = bg_tx.send(BackgroundMsg::ReviewFinished {
+                            gen_id,
+                            key,
+                            result: Err("Review cancelled.".to_string()),
+                        });
+                        if let Some(w) = waker {
+                            w();
+                        }
+                        return;
+                    }
+                    fresh.diff = diff;
+                    fresh.diff_error = diff_error;
+                } else {
+                    fresh.diff = details.diff.clone();
+                    fresh.diff_error = details.diff_error.clone();
+                }
+
+                let _ = PullRequestCache::default().save_details(&fresh);
+                let _ = bg_tx.send(BackgroundMsg::PrDetailsLoaded {
+                    repo: fresh.repo.clone(),
+                    number: fresh.pull_request_number,
+                    result: Ok(fresh.clone()),
+                    saved_review: None,
+                    expect_diff: false,
+                });
+                if let Some(w) = &waker {
+                    w();
+                }
+                details = fresh;
+            }
+
             let result = generate_review_streaming_with_context(
                 &details,
                 &settings,
