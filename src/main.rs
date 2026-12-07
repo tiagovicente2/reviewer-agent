@@ -225,7 +225,9 @@ mod tests {
                 }
                 "onboarding-connect" => {
                     assert!(rt.find("onboarding-remote-card").is_some());
+                    assert!(rt.find("onboarding-cloud-gh-card").is_some());
                     assert!(rt.find("onboarding-cloud-signin").is_some());
+                    assert!(rt.find("onboarding-agents-recheck").is_some());
                     assert!(rt.find("onboarding-remote-url-input").is_none());
                 }
                 "onboarding-local" => assert!(rt.find("onboarding-local-gh-card").is_some()),

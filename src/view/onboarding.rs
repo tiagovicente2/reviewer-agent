@@ -2,6 +2,7 @@ use rune::{col, icon, row, text, Color, El, TextStyle, Tx};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
 use rune_theme_opencode::icons;
 
+use crate::agent::{list_agent_availability, list_available_models_refresh};
 use crate::github::check_auth_status_uncached;
 use crate::model::{CodeAgent, RemoteConnectionState};
 use crate::state::{AppState, BackgroundMsg};
@@ -424,52 +425,30 @@ fn step_connect_cloud(s: &AppState, k: &Kit) -> El {
                 .key("onboarding-remote-card")
                 .w_full()
                 .padding(16.0)
-                .gap(10.0)
+                .gap(12.0)
                 .radius(k.radius.md)
                 .fill(c.layer_01)
                 .border(1.0, c.border_weak)
+                .child(gh_cli_card(s, k, "onboarding-cloud-gh"))
                 .child(status_block)
-                .children(remote_auth_messages(s, k, "onboarding-remote")),
+                .children(remote_auth_messages(s, k, "onboarding-remote"))
+                .child(coding_agent_section(
+                    s,
+                    k,
+                    "Local Coding Agent (for deep reviews)",
+                )),
         )
-        .child(connect_footer(k, configured))
+        .child(connect_footer(k, configured || s.auth.authenticated))
 }
 
 fn step_connect_local(s: &AppState, k: &Kit) -> El {
     let c = &k.c;
     let gh_ok = s.auth.authenticated;
-    let gh_label = if gh_ok {
-        format!(
-            "Signed in as @{}",
-            s.auth.username.as_deref().unwrap_or("github")
-        )
-    } else {
-        "GitHub CLI not signed in".to_string()
-    };
     let heading_style = TextStyle {
         size: 20.0,
         line_height: 26.0,
         ..k.ty.body_medium
     };
-
-    let mut agent_row = row().w_full().gap(8.0).flex_wrap();
-    for agent in CodeAgent::ALL {
-        let selected = s.settings.code_agent == agent;
-        agent_row = agent_row.child(
-            Button::new(agent.label())
-                .variant(if selected {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut AppState| {
-                    s.select_code_agent(agent);
-                    save_app_settings_async(s.settings.clone());
-                })
-                .build(k)
-                .key(format!("onboarding-agent-{}", agent.as_str())),
-        );
-    }
 
     col()
         .w_full()
@@ -496,82 +475,200 @@ fn step_connect_local(s: &AppState, k: &Kit) -> El {
                 .radius(k.radius.md)
                 .fill(c.layer_01)
                 .border(1.0, c.border_weak)
+                .child(gh_cli_card(s, k, "onboarding-local-gh"))
+                .child(coding_agent_section(s, k, "Coding Agent")),
+        )
+        .child(connect_footer(k, gh_ok))
+}
+
+fn gh_cli_card(s: &AppState, k: &Kit, key_prefix: &str) -> El {
+    let c = &k.c;
+    let gh_ok = s.auth.authenticated;
+    let gh_label = if gh_ok {
+        format!(
+            "GitHub CLI signed in as @{}",
+            s.auth.username.as_deref().unwrap_or("github")
+        )
+    } else {
+        "GitHub CLI not signed in".to_string()
+    };
+    let gh_sub = if gh_ok {
+        "Ready to fetch PRs and publish reviews"
+    } else {
+        "Required to publish reviews and connect to the cloud server"
+    };
+
+    row()
+        .key(format!("{key_prefix}-card"))
+        .w_full()
+        .padding(12.0)
+        .radius(k.radius.sm)
+        .fill(c.bg_base)
+        .border(1.0, c.border_weak)
+        .center_y()
+        .justify_between()
+        .gap(10.0)
+        .child(
+            row()
+                .gap(10.0)
+                .center_y()
+                .grow(1.0)
+                .min_w(0.0)
                 .child(
-                    row()
-                        .key("onboarding-local-gh-card")
-                        .w_full()
-                        .padding(12.0)
-                        .radius(k.radius.sm)
-                        .fill(c.bg_base)
-                        .border(1.0, c.border_weak)
-                        .center_y()
-                        .justify_between()
-                        .gap(10.0)
-                        .child(
-                            row()
-                                .gap(10.0)
-                                .center_y()
-                                .child(
-                                    icon(
-                                        if gh_ok {
-                                            &icons::CIRCLE_CHECK
-                                        } else {
-                                            &icons::GITHUB
-                                        },
-                                        18.0,
-                                    )
-                                    .color(if gh_ok {
-                                        c.success.fg
-                                    } else {
-                                        c.text_muted
-                                    }),
-                                )
-                                .child(text(gh_label).font(k.ty.ui_medium).color(c.text_base)),
-                        )
-                        .child(
-                            row()
-                                .gap(6.0)
-                                .children((!gh_ok).then(|| {
-                                    Button::new("Sign in")
-                                        .variant(ButtonVariant::Submit)
-                                        .control_size(ControlSize::Small)
-                                        .icon(&icons::GITHUB)
-                                        .on_press(|s: &mut AppState| s.trigger_github_login())
-                                        .build(k)
-                                        .key("onboarding-local-gh-signin")
-                                }))
-                                .child(
-                                    Button::new("Re-check")
-                                        .variant(ButtonVariant::Ghost)
-                                        .control_size(ControlSize::Small)
-                                        .on_press(|s: &mut AppState| {
-                                            s.auth_loading = true;
-                                            s.spawn_bg(|tx, waker| {
-                                                let auth = check_auth_status_uncached();
-                                                let _ = tx.send(BackgroundMsg::AuthChecked(auth));
-                                                if let Some(w) = waker {
-                                                    w();
-                                                }
-                                            });
-                                        })
-                                        .build(k)
-                                        .key("onboarding-local-gh-recheck"),
-                                ),
-                        ),
+                    icon(
+                        if gh_ok {
+                            &icons::CIRCLE_CHECK
+                        } else {
+                            &icons::GITHUB
+                        },
+                        18.0,
+                    )
+                    .color(if gh_ok { c.success.fg } else { c.text_muted }),
                 )
                 .child(
                     col()
-                        .w_full()
-                        .gap(8.0)
+                        .gap(2.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(text(gh_label).font(k.ty.ui_medium).color(c.text_base))
                         .child(
-                            text("Coding Agent")
-                                .font(k.ty.small_medium)
-                                .color(c.text_muted),
-                        )
-                        .child(agent_row),
+                            text(gh_sub)
+                                .font(k.ty.small)
+                                .color(c.text_muted)
+                                .wrap()
+                                .min_w(0.0),
+                        ),
                 ),
         )
-        .child(connect_footer(k, gh_ok))
+        .child(
+            row()
+                .gap(6.0)
+                .children((!gh_ok).then(|| {
+                    Button::new("Sign in")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .icon(&icons::GITHUB)
+                        .on_press(|s: &mut AppState| s.trigger_github_login())
+                        .build(k)
+                        .key(format!("{key_prefix}-signin"))
+                }))
+                .child(
+                    Button::new("Re-check")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            s.auth_loading = true;
+                            s.spawn_bg(|tx, waker| {
+                                let auth = check_auth_status_uncached();
+                                let _ = tx.send(BackgroundMsg::AuthChecked(auth));
+                                if let Some(w) = waker {
+                                    w();
+                                }
+                            });
+                        })
+                        .build(k)
+                        .key(format!("{key_prefix}-recheck")),
+                ),
+        )
+}
+
+fn coding_agent_section(s: &AppState, k: &Kit, label: &str) -> El {
+    let c = &k.c;
+    let mut agent_row = row().w_full().gap(8.0).flex_wrap();
+    for agent in CodeAgent::ALL {
+        let selected = s.settings.code_agent == agent;
+        let avail = s.agents.iter().find(|a| a.id == agent);
+        let ready = avail.is_some_and(|a| a.ready);
+        let btn_label = if ready {
+            format!("{} ✓", agent.label())
+        } else {
+            agent.label().to_string()
+        };
+        agent_row = agent_row.child(
+            Button::new(btn_label)
+                .variant(if selected {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut AppState| {
+                    s.select_code_agent(agent);
+                    save_app_settings_async(s.settings.clone());
+                })
+                .build(k)
+                .key(format!("onboarding-agent-{}", agent.as_str())),
+        );
+    }
+
+    let selected_agent = s.settings.code_agent;
+    let selected_avail = s.agents.iter().find(|a| a.id == selected_agent);
+    let (status_text, status_color) = match selected_avail {
+        Some(a) if a.ready => (
+            format!("{} CLI detected and ready.", selected_agent.label()),
+            c.success.fg,
+        ),
+        Some(a) if a.installed => (
+            a.reason
+                .clone()
+                .unwrap_or_else(|| format!("{} CLI installed, needs setup.", selected_agent.label())),
+            c.warning.fg,
+        ),
+        Some(a) => (
+            a.reason.clone().unwrap_or_else(|| {
+                format!(
+                    "{} CLI not found in PATH — install it or pick another agent.",
+                    selected_agent.label()
+                )
+            }),
+            c.text_muted,
+        ),
+        None => (
+            format!("Checking {} CLI availability...", selected_agent.label()),
+            c.text_muted,
+        ),
+    };
+
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .justify_between()
+                .child(text(label).font(k.ty.small_medium).color(c.text_muted))
+                .child(
+                    Button::new("Re-check")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut AppState| {
+                            let selected = s.settings.code_agent;
+                            s.models_loading = true;
+                            s.spawn_bg(move |tx, waker| {
+                                let agents = list_agent_availability();
+                                let models = list_available_models_refresh(selected);
+                                let _ = tx.send(BackgroundMsg::AgentStatusRefreshed {
+                                    agents,
+                                    models,
+                                });
+                                if let Some(w) = waker {
+                                    w();
+                                }
+                            });
+                        })
+                        .build(k)
+                        .key("onboarding-agents-recheck"),
+                ),
+        )
+        .child(agent_row)
+        .child(
+            text(status_text)
+                .font(k.ty.small)
+                .color(status_color)
+                .wrap()
+                .min_w(0.0),
+        )
 }
 
 fn connect_footer(k: &Kit, ready: bool) -> El {

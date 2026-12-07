@@ -466,10 +466,12 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         let (bg_tx, bg_rx) = mpsc::channel();
-        let settings = load_app_settings();
+        let mut settings = load_app_settings();
         let screen = if settings.onboarding_complete {
             Screen::Workspace
         } else {
+            // Fresh installs default to the recommended Cloud Pre-review + Local mode.
+            settings.remote_enabled = true;
             Screen::Onboarding
         };
 
@@ -1620,6 +1622,22 @@ impl AppState {
                             {
                                 details.diff = p_diff;
                                 details.diff_error = p_err;
+                                self.diff_loading = false;
+                            } else if details.diff.is_empty()
+                                && let Some(existing) = self.active_pr.as_ref().filter(|p| {
+                                    p.pr_key() == key
+                                        && p.head_sha == details.head_sha
+                                        && (!p.diff.is_empty()
+                                            || p.diff_error.is_some()
+                                            || !self.diff_loading)
+                                })
+                            {
+                                // `PrDiffLoaded` already arrived while `active_pr` was populated
+                                // (e.g. from cache or a fast remote server bundle) before `gh`
+                                // details finished. Preserve the loaded diff instead of resetting
+                                // `diff_loading` back to `true` forever.
+                                details.diff = existing.diff.clone();
+                                details.diff_error = existing.diff_error.clone();
                                 self.diff_loading = false;
                             } else {
                                 self.diff_loading = expect_diff
@@ -5999,5 +6017,72 @@ mod tests {
             .map(|f| f.id.as_str())
             .collect();
         assert_eq!(active_ids, vec!["f-keep"]);
+    }
+
+    #[test]
+    fn pr_details_loaded_preserves_diff_when_diff_arrived_after_remote_bundle() {
+        let mut state = AppState {
+            is_headless_scene: true,
+            selected_pr_key: Some("o/r#42".into()),
+            ..Default::default()
+        };
+
+        // 1. Fast remote bundle populates active_pr with empty diff and diff_loading = true.
+        let bundle = RemotePrBundle {
+            details: GitHubPullRequestDetails {
+                repo: "o/r".into(),
+                pull_request_number: 42,
+                title: "Big PR".into(),
+                author: "octocat".into(),
+                head_sha: "sha-big".into(),
+                changed_files_count: 15,
+                ..Default::default()
+            },
+            review_status: RemoteReviewStatus::Ready,
+            last_reviewed_sha: Some("sha-big".into()),
+            review_error: None,
+            review: None,
+            transcript: vec![],
+            follow_ups: vec![],
+            has_session: false,
+            discarded_findings: vec![],
+        };
+        state.apply_remote_bundle("o/r", 42, bundle);
+        assert!(state.diff_loading);
+
+        // 2. `gh pr diff` finishes BEFORE `gh api graphql` details.
+        let sample_diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n".to_string();
+        let _ = state.bg_tx.send(BackgroundMsg::PrDiffLoaded {
+            repo: "o/r".into(),
+            number: 42,
+            diff: sample_diff.clone(),
+            diff_error: None,
+        });
+        let mut tx = Tx::default();
+        assert!(state.drain_background(&mut tx));
+        assert!(!state.diff_loading);
+        assert_eq!(state.active_pr.as_ref().unwrap().diff, sample_diff);
+
+        // 3. `gh` PR details arrive later with empty diff and expect_diff = true.
+        let _ = state.bg_tx.send(BackgroundMsg::PrDetailsLoaded {
+            repo: "o/r".into(),
+            number: 42,
+            result: Ok(GitHubPullRequestDetails {
+                repo: "o/r".into(),
+                pull_request_number: 42,
+                title: "Big PR".into(),
+                author: "octocat".into(),
+                head_sha: "sha-big".into(),
+                changed_files_count: 15,
+                ..Default::default()
+            }),
+            saved_review: None,
+            expect_diff: true,
+        });
+        assert!(state.drain_background(&mut tx));
+        // Diff must be preserved and diff_loading must remain false.
+        assert!(!state.diff_loading);
+        assert_eq!(state.active_pr.as_ref().unwrap().diff, sample_diff);
+        assert_eq!(state.diff.files().len(), 1);
     }
 }
