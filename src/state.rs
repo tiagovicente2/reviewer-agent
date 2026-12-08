@@ -203,7 +203,11 @@ pub enum BackgroundMsg {
         agent: CodeAgent,
         result: ModelListResult,
     },
-    InboxLoaded(Result<Vec<GitHubPullRequestSummary>, String>),
+    InboxLoaded {
+        result: Result<Vec<GitHubPullRequestSummary>, String>,
+        quiet: bool,
+    },
+    PeriodicInboxTick,
     SearchCompleted {
         query: String,
         result: Result<Vec<GitHubPullRequestSummary>, String>,
@@ -876,6 +880,25 @@ impl AppState {
         //    failures fall back to the local `gh` inbox.
         self.start_remote_sse();
         self.spawn_inbox_fetch(false);
+        self.start_periodic_inbox_refresh();
+    }
+
+    fn start_periodic_inbox_refresh(&self) {
+        if self.is_headless_scene {
+            return;
+        }
+        self.spawn_bg(|tx, waker| {
+            const PERIODIC_INBOX_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+            loop {
+                std::thread::sleep(PERIODIC_INBOX_INTERVAL);
+                if tx.send(BackgroundMsg::PeriodicInboxTick).is_err() {
+                    return;
+                }
+                if let Some(w) = &waker {
+                    w();
+                }
+            }
+        });
     }
 
     pub fn refresh_inbox(&mut self) {
@@ -894,6 +917,11 @@ impl AppState {
         if let Some(client) = self.remote_client() {
             let generation = self.remote_sse_generation;
             self.spawn_bg(move |tx, waker| {
+                if !quiet {
+                    // Ask the server watcher to poll GitHub immediately so manual
+                    // reloads pick up brand-new PRs without waiting for the next tick.
+                    let _ = client.trigger_sync();
+                }
                 let result = client.fetch_inbox();
                 let failed = result.is_err();
                 let _ = tx.send(BackgroundMsg::RemoteInboxLoaded {
@@ -906,7 +934,10 @@ impl AppState {
                 }
                 if failed && !quiet {
                     let res = list_review_requests();
-                    let _ = tx.send(BackgroundMsg::InboxLoaded(res));
+                    let _ = tx.send(BackgroundMsg::InboxLoaded {
+                        result: res,
+                        quiet: false,
+                    });
                     if let Some(w) = &waker {
                         w();
                     }
@@ -914,12 +945,9 @@ impl AppState {
             });
             return;
         }
-        if quiet {
-            return;
-        }
-        self.spawn_bg(|tx, waker| {
+        self.spawn_bg(move |tx, waker| {
             let res = list_review_requests();
-            let _ = tx.send(BackgroundMsg::InboxLoaded(res));
+            let _ = tx.send(BackgroundMsg::InboxLoaded { result: res, quiet });
             if let Some(w) = waker {
                 w();
             }
@@ -1569,22 +1597,34 @@ impl AppState {
                         changed = true;
                     }
                 }
-                BackgroundMsg::InboxLoaded(res) => {
-                    self.inbox_loading = false;
-                    changed = true;
-                    match res {
+                BackgroundMsg::PeriodicInboxTick => {
+                    if self.screen == Screen::Workspace && !self.inbox_loading {
+                        self.spawn_inbox_fetch(true);
+                    }
+                }
+                BackgroundMsg::InboxLoaded { result, quiet } => {
+                    if !quiet {
+                        self.inbox_loading = false;
+                        changed = true;
+                    }
+                    match result {
                         Ok(list) => {
-                            self.apply_inbox_list(list);
+                            if !quiet || self.inbox_prs != list {
+                                changed = true;
+                                self.apply_inbox_list(list);
+                            }
                         }
                         Err(err) => {
-                            self.inbox_error = Some(err.clone());
-                            self.log_error("Refresh inbox", &err);
-                            self.push_toast(
-                                Tone::Error,
-                                "Failed to load PR inbox",
-                                Some(err),
-                                tx,
-                            );
+                            if !quiet {
+                                self.inbox_error = Some(err.clone());
+                                self.log_error("Refresh inbox", &err);
+                                self.push_toast(
+                                    Tone::Error,
+                                    "Failed to load PR inbox",
+                                    Some(err),
+                                    tx,
+                                );
+                            }
                         }
                     }
                 }

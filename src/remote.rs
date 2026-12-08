@@ -517,12 +517,14 @@ impl RemoteClient {
             on_status(RemoteStreamStatus::Unauthorized);
             return;
         };
-        // No global/body timeout: the stream is long-lived. Connect and
-        // response-header timeouts still bound a dead server.
+        // No global/total-body timeout: the stream is long-lived. Connect,
+        // response-header, and per-read timeouts still bound dead/half-open
+        // sockets (the server sends SSE keep-alives every 15s).
         let agent: Agent = Agent::config_builder()
             .http_status_as_error(false)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_recv_response(Some(Duration::from_secs(20)))
+            .timeout_per_read(Some(Duration::from_secs(45)))
             .user_agent(concat!(
                 "reviewer-agent-desktop/",
                 env!("CARGO_PKG_VERSION")
