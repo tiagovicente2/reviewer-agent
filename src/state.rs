@@ -369,6 +369,8 @@ pub struct AppState {
     pub inbox_prs: Vec<GitHubPullRequestSummary>,
     pub search_results: Option<Vec<GitHubPullRequestSummary>>,
     pub inbox_loading: bool,
+    pub inbox_fetch_in_flight: bool,
+    pub periodic_tick_pending: Arc<AtomicBool>,
     pub inbox_error: Option<String>,
     pub search_loading: bool,
     pub inbox_filter: InboxFilter,
@@ -545,6 +547,8 @@ impl Default for AppState {
             inbox_prs: Vec::new(),
             search_results: None,
             inbox_loading: true,
+            inbox_fetch_in_flight: false,
+            periodic_tick_pending: Arc::new(AtomicBool::new(false)),
             inbox_error: None,
             search_loading: false,
             inbox_filter: InboxFilter::All,
@@ -805,15 +809,25 @@ impl AppState {
     }
 
     pub fn log_error(&mut self, context: impl Into<String>, message: impl Into<String>) {
+        let context = context.into();
+        let message = message.into();
+        let timestamp = now_iso_timestamp();
+        if let Some(latest) = self.error_log.first_mut()
+            && latest.context == context
+            && latest.message == message
+        {
+            latest.timestamp = timestamp;
+            return;
+        }
         let id = self.next_error_id;
         self.next_error_id += 1;
         self.error_log.insert(
             0,
             ErrorLogEntry {
                 id,
-                context: context.into(),
-                message: message.into(),
-                timestamp: now_iso_timestamp(),
+                context,
+                message,
+                timestamp,
             },
         );
         if self.error_log.len() > 50 {
@@ -887,10 +901,16 @@ impl AppState {
         if self.is_headless_scene {
             return;
         }
-        self.spawn_bg(|tx, waker| {
+        let pending = self.periodic_tick_pending.clone();
+        self.spawn_bg(move |tx, waker| {
             const PERIODIC_INBOX_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
             loop {
                 std::thread::sleep(PERIODIC_INBOX_INTERVAL);
+                if pending.swap(true, Ordering::Relaxed) {
+                    // A previous tick has not been drained yet (e.g. window hidden or asleep);
+                    // coalesce instead of queueing a backlog.
+                    continue;
+                }
                 if tx.send(BackgroundMsg::PeriodicInboxTick).is_err() {
                     return;
                 }
@@ -914,6 +934,10 @@ impl AppState {
         if self.is_headless_scene {
             return;
         }
+        if quiet && (self.inbox_fetch_in_flight || self.inbox_loading) {
+            return;
+        }
+        self.inbox_fetch_in_flight = true;
         if let Some(client) = self.remote_client() {
             let generation = self.remote_sse_generation;
             self.spawn_bg(move |tx, waker| {
@@ -1598,11 +1622,16 @@ impl AppState {
                     }
                 }
                 BackgroundMsg::PeriodicInboxTick => {
-                    if self.screen == Screen::Workspace && !self.inbox_loading {
+                    self.periodic_tick_pending.store(false, Ordering::Relaxed);
+                    if self.screen == Screen::Workspace
+                        && !self.inbox_loading
+                        && !self.inbox_fetch_in_flight
+                    {
                         self.spawn_inbox_fetch(true);
                     }
                 }
                 BackgroundMsg::InboxLoaded { result, quiet } => {
+                    self.inbox_fetch_in_flight = false;
                     if !quiet {
                         self.inbox_loading = false;
                         changed = true;
@@ -5032,10 +5061,12 @@ impl AppState {
                 result,
             } => {
                 if generation != self.remote_sse_generation {
+                    self.inbox_fetch_in_flight = false;
                     return false;
                 }
                 match result {
                     Ok(items) => {
+                        self.inbox_fetch_in_flight = false;
                         let list: Vec<GitHubPullRequestSummary> =
                             items.iter().map(|i| i.summary.clone()).collect();
                         self.remote_inbox_by_key = items
@@ -5046,11 +5077,20 @@ impl AppState {
                         self.apply_inbox_list(list);
                     }
                     Err(err) => {
-                        if !quiet {
-                            // The local `gh` fallback result follows as `InboxLoaded`.
+                        if quiet {
+                            self.inbox_fetch_in_flight = false;
+                            if err.is_unauthorized() {
+                                self.handle_remote_unauthorized(tx);
+                            }
+                            // Transient 5xx/network hiccups during quiet background polls
+                            // should not spam the Session Error Log; the SSE status pill
+                            // already reflects connection health and the next tick retries.
+                        } else {
+                            // The local `gh` fallback result follows as `InboxLoaded`,
+                            // which clears `inbox_fetch_in_flight`.
                             self.remote_inbox_by_key.clear();
+                            self.report_remote_error("Remote inbox", &err, tx, false);
                         }
-                        self.report_remote_error("Remote inbox", &err, tx, false);
                     }
                 }
             }
@@ -6124,5 +6164,35 @@ mod tests {
         assert!(!state.diff_loading);
         assert_eq!(state.active_pr.as_ref().unwrap().diff, sample_diff);
         assert_eq!(state.diff.files().len(), 1);
+    }
+
+    #[test]
+    fn quiet_remote_inbox_errors_do_not_spam_log_and_log_error_deduplicates() {
+        let mut state = AppState {
+            is_headless_scene: true,
+            inbox_fetch_in_flight: true,
+            ..Default::default()
+        };
+        let mut tx = Tx::default();
+
+        // Transient quiet background poll 502 clears in-flight without spamming error_log.
+        let _ = state.bg_tx.send(BackgroundMsg::RemoteInboxLoaded {
+            generation: state.remote_sse_generation,
+            quiet: true,
+            result: Err(RemoteError::Http {
+                status: 502,
+                message: "Bad Gateway".into(),
+            }),
+        });
+        state.drain_background(&mut tx);
+        assert!(!state.inbox_fetch_in_flight);
+        assert!(state.error_log.is_empty());
+
+        // Consecutive identical manual errors collapse into one log entry.
+        state.log_error("Remote inbox", "HTTP 502");
+        state.log_error("Remote inbox", "HTTP 502");
+        assert_eq!(state.error_log.len(), 1);
+        state.log_error("Remote inbox", "HTTP 503");
+        assert_eq!(state.error_log.len(), 2);
     }
 }
